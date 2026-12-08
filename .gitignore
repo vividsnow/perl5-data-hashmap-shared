@@ -14,3 +14,4 @@
 *.tar.gz
 *~
 /Data-HashMap-Shared-*/
+/dhs-build-*/

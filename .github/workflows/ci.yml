@@ -21,7 +21,7 @@ jobs:
       - run: perl Makefile.PL && make && make test
 
   alpine:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     name: Alpine / musl
     steps:
       - uses: actions/checkout@v7
@@ -100,7 +100,8 @@ jobs:
       - name: test under ASan
         run: |
           ASAN_LIB=$(cc -print-file-name=libasan.so)
-          LD_PRELOAD=$ASAN_LIB ASAN_OPTIONS=detect_leaks=0 make test
+          DHS_TEST_CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all' \
+            LD_PRELOAD=$ASAN_LIB ASAN_OPTIONS=detect_leaks=0 make test
       - name: author tests under ASan
         run: |
           ASAN_LIB=$(cc -print-file-name=libasan.so)
