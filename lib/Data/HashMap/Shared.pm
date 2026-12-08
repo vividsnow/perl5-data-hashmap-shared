@@ -1,7 +1,7 @@
 package Data::HashMap::Shared;
 use strict;
 use warnings;
-our $VERSION = '0.24';
+our $VERSION = '0.25';
 
 require XSLoader;
 XSLoader::load('Data::HashMap::Shared', $VERSION);
@@ -498,10 +498,12 @@ slots; operations must return before a context is freed or reused.
 
 Strings and integers are copied into caller-owned buffers.
 C<SHM_TOO_LARGE> reports a short output buffer, oversized byte keys or
-values, or insufficient table or arena capacity for an insert. A TTL other
-than 0 or C<SHM_API_DEFAULT_TTL> needs a TTL-enabled map and otherwise
-returns C<SHM_INCOMPATIBLE>. Timeouts bound lock acquisition, including the
-wait for readers to drain; work already holding a lock, including
+values, or insufficient table or arena capacity for an insert. A TTL of 0
+is permanent and C<SHM_API_DEFAULT_TTL> takes the map's default; any other
+TTL needs a TTL-enabled map and otherwise returns C<SHM_INCOMPATIBLE>.
+C<shm_add_ttl> inserts only when the key is absent or expired, and
+otherwise returns C<SHM_EXISTS>. Timeouts bound lock acquisition, including
+the wait for readers to drain; work already holding a lock, including
 recovery, can take longer. A lock that needs a reader slot on a shard with
 none free returns C<SHM_AGAIN>, though a lock-free lookup can still
 succeed. C<shm_ctx_slots_in_use> counts a lane's slots and

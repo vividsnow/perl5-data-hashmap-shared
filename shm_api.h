@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define SHM_API_VERSION 2u
+#define SHM_API_VERSION 3u
 #define SHM_API_LAYOUT_VERSION 10u
 #define SHM_API_DEFAULT_TIMEOUT_MS 5000u
 #define SHM_API_DEFAULT_TTL UINT32_MAX
@@ -28,7 +28,8 @@ typedef enum {
     SHM_INVALID,
     SHM_NOMEM,
     SHM_IO,
-    SHM_READONLY
+    SHM_READONLY,
+    SHM_EXISTS
 } ShmStatus;
 
 typedef enum {
@@ -96,8 +97,12 @@ uint64_t shm_writer_registry_overflows(void);
 ShmStatus shm_get_copy(ShmCtx *ctx, ShmMapping *map, ShmValue key, void *out,
                        size_t out_cap, size_t *out_len, uint32_t *out_utf8);
 ShmStatus shm_exists(ShmCtx *ctx, ShmMapping *map, ShmValue key);
-/* A ttl other than 0 or SHM_API_DEFAULT_TTL needs a TTL-enabled map. */
+/* A ttl of 0 is permanent and SHM_API_DEFAULT_TTL takes the map default;
+ * any other ttl needs a TTL-enabled map. */
 ShmStatus shm_put_ttl(ShmCtx *ctx, ShmMapping *map, ShmValue key, ShmValue value,
+                      uint32_t ttl);
+/* Insert only if the key is absent or expired; SHM_EXISTS if it is live. */
+ShmStatus shm_add_ttl(ShmCtx *ctx, ShmMapping *map, ShmValue key, ShmValue value,
                       uint32_t ttl);
 ShmStatus shm_incr_by(ShmCtx *ctx, ShmMapping *map, ShmValue key, int64_t delta,
                       int64_t *out);

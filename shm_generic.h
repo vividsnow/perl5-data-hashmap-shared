@@ -4097,7 +4097,7 @@ static int SHM_FN(add_impl)(ShmHandle *h,
     ShmHeader *hdr = h->mapping->hdr;
     SHM_NODE_TYPE *nodes = (SHM_NODE_TYPE *)h->mapping->nodes;
     uint8_t *states = h->mapping->states;
-    shm_rwlock_wrlock(h);
+    if (!shm_rwlock_wrlock(h) || !shm_write_allowed(h, 1)) return 0;
     uint32_t now = h->mapping->expires_at ? shm_now() : 0;
     shm_seqlock_write_begin(&hdr->seq);
 
@@ -4144,6 +4144,7 @@ static int SHM_FN(add_impl)(ShmHandle *h,
     }
 
     if ((insert_pos = SHM_FN(insert_slot)(h, pos, mask, insert_pos)) == UINT32_MAX) {
+        if (h->ctx.deadline_ns) h->ctx.error = ENOBUFS;
         shm_seqlock_write_end(&hdr->seq);
         shm_rwlock_wrunlock(h);
         return 0;
@@ -4157,6 +4158,7 @@ static int SHM_FN(add_impl)(ShmHandle *h,
     nodes[insert_pos].key = key;
 #else
     if (!SHM_FN(store_or_evict)(h, &nodes[insert_pos].key_off, &nodes[insert_pos].key_len, key_str, key_len, key_utf8, SHM_LRU_NONE)) {
+        if (h->ctx.deadline_ns) h->ctx.error = ENOBUFS;
         shm_seqlock_write_end(&hdr->seq);
         shm_rwlock_wrunlock(h);
         return 0;
@@ -4167,6 +4169,7 @@ static int SHM_FN(add_impl)(ShmHandle *h,
 #ifndef SHM_KEY_IS_INT
         shm_str_free(hdr, h->mapping->arena, nodes[insert_pos].key_off, nodes[insert_pos].key_len);
 #endif
+        if (h->ctx.deadline_ns) h->ctx.error = ENOBUFS;
         shm_seqlock_write_end(&hdr->seq);
         shm_rwlock_wrunlock(h);
         return 0;

@@ -451,13 +451,15 @@ DESCRIPTION
 
     Strings and integers are copied into caller-owned buffers. "SHM_TOO_LARGE"
     reports a short output buffer, oversized byte keys or values, or
-    insufficient table or arena capacity for an insert. A TTL other than 0 or
-    "SHM_API_DEFAULT_TTL" needs a TTL-enabled map and otherwise returns
-    "SHM_INCOMPATIBLE". Timeouts bound lock acquisition, including the wait
-    for readers to drain; work already holding a lock, including recovery, can
-    take longer. A lock that needs a reader slot on a shard with none free
-    returns "SHM_AGAIN", though a lock-free lookup can still succeed.
-    "shm_ctx_slots_in_use" counts a lane's slots and
+    insufficient table or arena capacity for an insert. A TTL of 0 is
+    permanent and "SHM_API_DEFAULT_TTL" takes the map's default; any other TTL
+    needs a TTL-enabled map and otherwise returns "SHM_INCOMPATIBLE".
+    "shm_add_ttl" inserts only when the key is absent or expired, and
+    otherwise returns "SHM_EXISTS". Timeouts bound lock acquisition, including
+    the wait for readers to drain; work already holding a lock, including
+    recovery, can take longer. A lock that needs a reader slot on a shard with
+    none free returns "SHM_AGAIN", though a lock-free lookup can still
+    succeed. "shm_ctx_slots_in_use" counts a lane's slots and
     "shm_writer_registry_overflows" counts registry allocation failures.
 
     Attach only files from trusted owners on the same architecture and PID

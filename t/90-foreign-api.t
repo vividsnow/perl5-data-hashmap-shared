@@ -215,6 +215,98 @@ for my $mode (qw(writer reader)) {
     is $map->stat_recoveries, 1, 'Perl recovered the dead C writer' if $mode eq 'writer';
 }
 {
+    Data::HashMap::Shared::II->new("$dir/add-II", 16);
+    Data::HashMap::Shared::IS->new("$dir/add-IS", 16);
+    Data::HashMap::Shared::SI->new("$dir/add-SI", 16);
+    Data::HashMap::Shared::SS->new("$dir/add-SS", 16);
+    Data::HashMap::Shared::II->new("$dir/add-full", 1);
+    Data::HashMap::Shared::SS->new("$dir/add-arena", 16, 0, 0, 0, 4096);
+    my $ttl_map = Data::HashMap::Shared::SS->new("$dir/add-ttl", 64, 0, 300);
+    $ttl_map->put_ttl(stale => 'old', 1);
+    $ttl_map->put(live => 'held');
+    sleep 2;
+    is system(@runner, $probe, 'add', $dir), 0,
+        'add inserts once, reports a live key as existing and a full map as too large';
+    is $ttl_map->get('stale'), 'fresh', 'an expired key counts as absent';
+    my (undef, $left) = $ttl_map->get_with_ttl('stale');
+    ok $left > 250 && $left <= 300, 'the default TTL applies to a replaced expired key';
+    is $ttl_map->get('live'), 'held', 'a live key keeps its value';
+    is +($ttl_map->get_with_ttl('perm'))[1], 0, 'ttl 0 adds a permanent key';
+    my (undef, $short) = $ttl_map->get_with_ttl('short');
+    ok $short >= 1 && $short <= 7, 'an explicit ttl applies';
+}
+
+{
+    my $prefix = "$dir/race";
+    my $set = Data::HashMap::Shared::SS->new_sharded($prefix, 4, 8192, 8000, 300);
+    pipe my $gate_r, my $gate_w or die "pipe: $!";
+    my $racer = '
+        my $s = Data::HashMap::Shared::SS->new_sharded($ARGV[0], 4, 8192, 8000, 300);
+        $| = 1;
+        print "ready\n";
+        1 while <STDIN>;
+        for my $i (reverse 0 .. 19999) { print "$i $ARGV[1]\n" if $s->add("race-$i", $ARGV[1]) }
+    ';
+    my @racers = ((map [$_, @runner, $probe, 'add-race', $prefix, $_], qw(c0 c1)),
+                  (map [$_, $^X, '-Mblib', '-MData::HashMap::Shared::SS', '-e', $racer, $prefix, $_], qw(p0 p1 p2)));
+    my %pid;
+    for my $r (@racers) {
+        my ($tag, @cmd) = @$r;
+        my $pid = fork;
+        BAIL_OUT("fork: $!") unless defined $pid;
+        if (!$pid) {
+            close $gate_w;
+            open STDIN, '<&', $gate_r or die "stdin: $!";
+            open STDOUT, '>', "$dir/race-$tag" or die "stdout: $!";
+            exec @cmd or die "exec: $!";
+        }
+        $pid{$tag} = $pid;
+    }
+    close $gate_r;
+    my $deadline = time + 60;
+    my $ready = sub {
+        my $tag = shift;
+        open my $fh, '<', "$dir/race-$tag" or return 0;
+        my $line = <$fh>;
+        return defined $line && $line eq "ready\n";
+    };
+    select undef, undef, undef, 0.05 until time > $deadline || !grep !$ready->($_), keys %pid;
+    ok !grep(!$ready->($_), keys %pid), 'all racers attached before the start';
+    close $gate_w;
+    my %fail;
+    for my $tag (sort keys %pid) {
+        my $done = eval {
+            local $SIG{ALRM} = sub { die "timeout\n" };
+            alarm 120;
+            waitpid $pid{$tag}, 0;
+            alarm 0;
+            1;
+        };
+        alarm 0;
+        if (!$done) { kill 'KILL', $pid{$tag}; waitpid $pid{$tag}, 0; }
+        $fail{$tag} = $? unless $done && $? == 0;
+    }
+    is_deeply \%fail, {}, 'every racer finished';
+    my (%winners, %by);
+    for my $tag (sort keys %pid) {
+        open my $fh, '<', "$dir/race-$tag" or die "$dir/race-$tag: $!";
+        <$fh>;
+        while (my $line = <$fh>) {
+            my ($i, $value) = split ' ', $line;
+            push @{$winners{$i}}, $value;
+            $by{substr $value, 0, 1}++;
+        }
+    }
+    my @wrong = grep { @{$winners{$_} || []} != 1 } 0 .. 19999;
+    is scalar(@wrong), 0, 'C lanes and Perl processes: exactly one winner per key'
+        or diag "first bad round $wrong[0]: @{$winners{$wrong[0]} || ['none']}";
+    my @mismatch = grep { $winners{$_} && @{$winners{$_}} == 1 &&
+        ($set->get("race-$_") // '') ne $winners{$_}[0] } 0 .. 19999;
+    is scalar(@mismatch), 0, 'each key holds its winner\'s value';
+    ok $by{c} && $by{p}, sprintf "both C and Perl won rounds (C %d, Perl %d)", $by{c} // 0, $by{p} // 0;
+}
+
+{
     my $prefix = "$dir/stray-set";
     Data::HashMap::Shared::II->new_sharded($prefix, 2, 64);
     is system(@runner, $probe, 'sharded-status', $prefix, 'ok'), 0, 'a stamped set attaches';

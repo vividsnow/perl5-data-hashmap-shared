@@ -1,5 +1,9 @@
 Revision history for Data-HashMap-Shared
 
+0.25      2026-12-09
+          - C API: new shm_add_ttl, insert only if absent or expired
+            (SHM_EXISTS otherwise); SHM_API_VERSION is 3.
+
 0.24      2026-12-08
           - New: attach-only C API (shm_api.h) for II, IS, SI and SS maps and
             shard sets.

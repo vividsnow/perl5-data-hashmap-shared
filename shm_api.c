@@ -605,6 +605,24 @@ ShmStatus shm_put_ttl(ShmCtx *ctx, ShmMapping *map, ShmValue key, ShmValue value
     return result(h, ok, SHM_TOO_LARGE);
 }
 
+ShmStatus shm_add_ttl(ShmCtx *ctx, ShmMapping *map, ShmValue key, ShmValue value, uint32_t ttl) {
+    ShmHandle *h;
+    ShmOp op = ttl && ttl != SHM_API_DEFAULT_TTL ? SHM_OP_WRITE_TTL : SHM_OP_WRITE;
+    ShmStatus status = start_op(ctx, map, key, op, &value, &h);
+    if (status != SHM_OK) return status;
+    if (ttl == SHM_TTL_USE_DEFAULT - 1) ttl = SHM_TTL_USE_DEFAULT - 2;
+    int ok;
+    switch (map->hdr->variant_id) {
+    case SHM_II: ok = shm_ii_add_impl(h, key.integer, value.integer, ttl); break;
+    case SHM_IS: ok = shm_is_add_impl(h, key.integer, value_bytes(value), value.size, value.utf8, ttl); break;
+    case SHM_SI: ok = shm_si_add_impl(h, value_bytes(key), key.size, key.utf8, value.integer, ttl); break;
+    case SHM_SS: ok = shm_ss_add_impl(h, value_bytes(key), key.size, key.utf8,
+                                     value_bytes(value), value.size, value.utf8, ttl); break;
+    default: return SHM_INCOMPATIBLE;
+    }
+    return result(h, ok, SHM_EXISTS);
+}
+
 ShmStatus shm_incr_by(ShmCtx *ctx, ShmMapping *map, ShmValue key, int64_t delta, int64_t *out) {
     if (!out) return SHM_INVALID;
     ShmHandle *h;

@@ -191,7 +191,7 @@ static void check_odd_frozen(const char *path) {
 }
 
 static const char *const status_names[] = { "ok", "miss", "too-large", "incompatible", "corrupt",
-    "timeout", "again", "invalid", "nomem", "io", "readonly" };
+    "timeout", "again", "invalid", "nomem", "io", "readonly", "exists" };
 
 static void expect_status(const char *what, ShmStatus status, const char *expected) {
     CHECK((size_t)status < sizeof(status_names) / sizeof(status_names[0]));
@@ -314,6 +314,144 @@ static void check_registry(const char *dir) {
     shm_ctx_free(ctx);
 }
 
+static ShmValue str_value(const char *s) {
+    ShmValue result = { .bytes = s, .size = strlen(s) };
+    return result;
+}
+
+static ShmMapping *attach_in(const char *dir, const char *name, ShmVariant variant) {
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    CHECK(n > 0 && (size_t)n < sizeof(path));
+    ShmMapping *m;
+    CHECK(shm_attach(path, variant, NULL, &m) == SHM_OK);
+    return m;
+}
+
+static void expect_add(ShmCtx *ctx, ShmMapping *m, ShmValue key, ShmValue value, uint32_t ttl,
+                       const char *expected) {
+    expect_status("shm_add_ttl", shm_add_ttl(ctx, m, key, value, ttl), expected);
+}
+
+static void check_add(const char *dir) {
+    ShmCtx *ctx = shm_ctx_new(0);
+    CHECK(ctx);
+    static const struct { const char *name; ShmVariant variant; } maps[] = {
+        { "add-II", SHM_II }, { "add-IS", SHM_IS }, { "add-SI", SHM_SI }, { "add-SS", SHM_SS } };
+    for (size_t i = 0; i < sizeof(maps) / sizeof(maps[0]); i++) {
+        ShmMapping *m = attach_in(dir, maps[i].name, maps[i].variant);
+        int skey = maps[i].variant == SHM_SI || maps[i].variant == SHM_SS;
+        int sval = maps[i].variant == SHM_IS || maps[i].variant == SHM_SS;
+        ShmValue key = skey ? str_value("key") : int_value(1);
+        ShmValue first = sval ? str_value("first") : int_value(10);
+        ShmValue second = sval ? str_value("second") : int_value(11);
+        expect_add(ctx, m, key, first, 0, "ok");
+        expect_add(ctx, m, key, second, 0, "exists");
+        expect_add(ctx, m, key, second, SHM_API_DEFAULT_TTL, "exists");
+        char out[16];
+        size_t len;
+        CHECK(shm_get_copy(ctx, m, key, out, sizeof(out), &len, NULL) == SHM_OK);
+        if (sval) CHECK(len == 5 && !memcmp(out, "first", 5));
+        else CHECK(len == 8 && !memcmp(out, &first.integer, 8));
+        ShmValue other = skey ? str_value("other") : int_value(2);
+        expect_add(ctx, m, other, second, 5, "incompatible");
+        CHECK(shm_exists(ctx, m, other) == SHM_MISS);
+        expect_add(ctx, m, other, second, SHM_API_DEFAULT_TTL, "ok");
+        shm_detach(m);
+    }
+
+    ShmMapping *ttl = attach_in(dir, "add-ttl", SHM_SS);
+    expect_add(ctx, ttl, str_value("stale"), str_value("fresh"), SHM_API_DEFAULT_TTL, "ok");
+    expect_add(ctx, ttl, str_value("live"), str_value("taken"), 7, "exists");
+    expect_add(ctx, ttl, str_value("perm"), str_value("p"), 0, "ok");
+    expect_add(ctx, ttl, str_value("short"), str_value("s"), 7, "ok");
+    expect_add(ctx, ttl, str_value("short"), str_value("t"), 7, "exists");
+    shm_detach(ttl);
+
+    ShmMapping *full = attach_in(dir, "add-full", SHM_II);
+    int64_t n = 0;
+    while (shm_put_ttl(ctx, full, int_value(n), int_value(n), 0) == SHM_OK) CHECK(++n < 1000);
+    CHECK(n >= 16);
+    expect_add(ctx, full, int_value(n), int_value(n), 0, "too-large");
+    expect_add(ctx, full, int_value(0), int_value(n), 0, "exists");
+    CHECK(shm_exists(ctx, full, int_value(n)) == SHM_MISS);
+    shm_detach(full);
+
+    /* A leaked key per failed add would fill this 4 KiB arena. */
+    ShmMapping *arena = attach_in(dir, "add-arena", SHM_SS);
+    static char big[8000];
+    ShmValue huge = { .bytes = big, .size = sizeof(big) };
+    ShmValue long_key = str_value("a-key-long-enough-for-the-arena");
+    for (int i = 0; i < 500; i++) expect_add(ctx, arena, long_key, huge, 0, "too-large");
+    CHECK(shm_exists(ctx, arena, long_key) == SHM_MISS);
+    expect_add(ctx, arena, long_key, str_value("fits"), 0, "ok");
+    shm_detach(arena);
+
+    char frozen[PATH_MAX];
+    int len = snprintf(frozen, sizeof(frozen), "%s/frozen", dir);
+    CHECK(len > 0 && (size_t)len < sizeof(frozen));
+    ShmAttachOptions readonly = { .flags = SHM_ATTACH_READONLY };
+    ShmMapping *ro;
+    CHECK(shm_attach(frozen, SHM_II, &readonly, &ro) == SHM_OK);
+    expect_add(ctx, ro, int_value(9), int_value(9), 0, "readonly");
+    shm_detach(ro);
+    shm_ctx_free(ctx);
+}
+
+#define RACE_ROUNDS 20000
+#define RACE_THREADS 4
+
+struct AddRace {
+    ShmTable *table;
+    const char *tag;
+    int thread;
+    pthread_barrier_t *barrier;
+    char won[RACE_ROUNDS][32];
+};
+
+static void *add_racer(void *arg) {
+    struct AddRace *r = arg;
+    ShmCtx *ctx = shm_ctx_new(0);
+    CHECK(ctx);
+    pthread_barrier_wait(r->barrier);
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        char key[32], value[32];
+        snprintf(key, sizeof(key), "race-%d", i);
+        snprintf(value, sizeof(value), "%s-t%d", r->tag, r->thread);
+        ShmMapping *m;
+        CHECK(shm_route_borrowed(r->table, str_value(key), &m) == SHM_OK);
+        ShmStatus status = shm_add_ttl(ctx, m, str_value(key), str_value(value), SHM_API_DEFAULT_TTL);
+        CHECK(status == SHM_OK || status == SHM_EXISTS);
+        if (status == SHM_OK) memcpy(r->won[i], value, sizeof(value));
+    }
+    shm_ctx_free(ctx);
+    return NULL;
+}
+
+/* Attach, report ready, wait for stdin to close, then race; print each won round. */
+static void check_add_race(const char *prefix, const char *tag) {
+    ShmTable *table;
+    CHECK(shm_attach_sharded(prefix, SHM_SS, NULL, &table) == SHM_OK);
+    puts("ready");
+    CHECK(fflush(stdout) == 0);
+    while (getchar() != EOF) {}
+    pthread_barrier_t barrier;
+    CHECK(pthread_barrier_init(&barrier, NULL, RACE_THREADS) == 0);
+    static struct AddRace racers[RACE_THREADS];
+    pthread_t threads[RACE_THREADS];
+    for (int t = 0; t < RACE_THREADS; t++) {
+        racers[t] = (struct AddRace){ .table = table, .tag = tag, .thread = t, .barrier = &barrier };
+        CHECK(pthread_create(&threads[t], NULL, add_racer, &racers[t]) == 0);
+    }
+    for (int t = 0; t < RACE_THREADS; t++) CHECK(pthread_join(threads[t], NULL) == 0);
+    for (int t = 0; t < RACE_THREADS; t++)
+        for (int i = 0; i < RACE_ROUNDS; i++)
+            if (racers[t].won[i][0]) printf("%d %s\n", i, racers[t].won[i]);
+    CHECK(fflush(stdout) == 0);
+    pthread_barrier_destroy(&barrier);
+    shm_table_free(table);
+}
+
 static void hold_lock(const char *path, int write) {
     ShmMapping *map;
     CHECK(shm_attach(path, SHM_II, NULL, &map) == SHM_OK);
@@ -348,15 +486,22 @@ static void check_timeout(const char *path, int writer) {
     CHECK(ctx);
     ShmValue key = int_value(1);
     int64_t value;
+    uint32_t held_wlock = __atomic_load_n(&map->hdr->wlock, __ATOMIC_ACQUIRE);
+    uint32_t held_seq = __atomic_load_n(&map->hdr->seq, __ATOMIC_ACQUIRE);
     if (writer) {
         CHECK(shm_get_copy(ctx, map, key, &value, sizeof(value), NULL, NULL) == SHM_TIMEOUT);
         CHECK(shm_exists(ctx, map, key) == SHM_TIMEOUT);
         CHECK(shm_incr_by(ctx, map, key, 1, &value) == SHM_TIMEOUT);
     }
     CHECK(shm_put_ttl(ctx, map, key, int_value(99), 0) == SHM_TIMEOUT);
-    if (!writer) {
+    CHECK(shm_add_ttl(ctx, map, int_value(5), int_value(99), 0) == SHM_TIMEOUT);
+    if (writer) {
+        CHECK(__atomic_load_n(&map->hdr->wlock, __ATOMIC_ACQUIRE) == held_wlock);
+        CHECK(__atomic_load_n(&map->hdr->seq, __ATOMIC_ACQUIRE) == held_seq);
+    } else {
         CHECK(__atomic_load_n(&map->hdr->wlock, __ATOMIC_ACQUIRE) == 0);
         CHECK(shm_get_copy(ctx, map, key, &value, sizeof(value), NULL, NULL) == SHM_OK && value == 17);
+        CHECK(shm_exists(ctx, map, int_value(5)) == SHM_MISS);
     }
     CHECK(shm_ctx_release_all(ctx) == SHM_OK);
     shm_ctx_free(ctx);
@@ -374,6 +519,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "attach-status") && argc == 4) check_attach_status(argv[2], argv[3]);
     else if (!strcmp(argv[1], "sharded-status") && argc == 4) check_sharded_status(argv[2], argv[3]);
     else if (!strcmp(argv[1], "invalid-mutators")) check_invalid_mutators(argv[2]);
+    else if (!strcmp(argv[1], "add")) check_add(argv[2]);
+    else if (!strcmp(argv[1], "add-race") && argc == 4) check_add_race(argv[2], argv[3]);
     else if (!strcmp(argv[1], "attach-race")) check_attach_race(argv[2]);
     else if (!strcmp(argv[1], "attach")) hold_attachment(argv[2]);
     else if (!strcmp(argv[1], "writer")) hold_lock(argv[2], 1);
