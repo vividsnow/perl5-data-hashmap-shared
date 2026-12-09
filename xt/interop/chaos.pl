@@ -1,8 +1,9 @@
 #!/usr/bin/env perl
 # Perl (any installed DHS, e.g. 0.23) and Rust over the C API on one set of
 # maps at once, under SIGKILL of every kind of process.
-#   perl xt/interop/chaos.pl --dhs DIR --crate DIR [--secs 70] [--kills 48]
-# Run with the perl and PERL5LIB whose DHS the Perl processes should use.
+#   perl xt/interop/chaos.pl --dhs DIR --crate DIR [--lib2 DIR] [--secs 70] [--kills 48]
+# Run with the perl and PERL5LIB whose DHS the Perl processes should use; with
+# --lib2, a built DHS tree, every second Perl process runs that one instead.
 use strict;
 use warnings;
 use Getopt::Long;
@@ -21,6 +22,7 @@ use constant {
     L_OPS => 10, L_TIMEOUTS => 11, L_GAVE_UP => 12,
     L_READS => 20, L_TORN => 21, L_REGRESS => 22, L_STALE => 23, L_READ_TIMEOUT => 24, L_READ_OTHER => 25, L_READ_RESIZED => 26,
     L_REPAIRED => 30, L_DEAD_SEEN => 31, L_BAD_LIVE => 32, L_BAD_DEAD => 33, L_RECYCLED => 34,
+    L_VERSION => 40, PREFILL => 1_600_000,
 };
 
 sub fnv {
@@ -54,9 +56,8 @@ sub attach {
 sub perl_writer {
     my ($dir, $ledger_path, $tag) = @_;
     my ($cnt, $ids, $kv) = attach($dir);
-use constant PREFILL => 1_600_000;
-$ids->put($_, 7) for 1000 .. 999 + PREFILL;
     my $L = Data::HashMap::Shared::II->new($ledger_path, 2048);
+    $L->put(L_VERSION, int($Data::HashMap::Shared::II::VERSION * 100 + 0.5));
     my $seq = 0;
     until (-e "$dir/stop") {
         my $r = int rand 100;
@@ -85,6 +86,7 @@ sub perl_reader {
     my ($dir, $ledger_path) = @_;
     my ($cnt, $ids, $kv) = attach($dir);
     my $L = Data::HashMap::Shared::II->new($ledger_path, 2048);
+    $L->put(L_VERSION, int($Data::HashMap::Shared::II::VERSION * 100 + 0.5));
     my (@last_cnt, @last_ids);
     my ($reads, $bad) = (0, 0);
     until (-e "$dir/stop") {
@@ -116,15 +118,18 @@ if (@ARGV && $ARGV[0] eq 'perl-writer') { perl_writer(@ARGV[1 .. 3]); exit 0 }
 if (@ARGV && $ARGV[0] eq 'perl-reader') { perl_reader(@ARGV[1 .. 2]); exit 0 }
 if (@ARGV && $ARGV[0] eq 'value') { print make_value(@ARGV[1, 2]), "\n"; exit 0 }
 
-my ($dhs, $crate, $work);
+my ($dhs, $crate, $work, $lib2);
 GetOptions(
     'dhs=s'   => \$dhs,
+    'lib2=s'  => \$lib2,
     'crate=s' => \$crate,
     'secs=i'  => \(my $secs = 70),
     'kills=i' => \(my $kill_target = 48),
     'work=s'  => \$work,
     'seed=i'  => \(my $seed = time),
-) && $dhs && $crate or die "usage: $0 --dhs DIR --crate DIR [--secs N] [--kills N] [--work DIR]\n";
+) && $dhs && $crate or die "usage: $0 --dhs DIR --crate DIR [--lib2 DIR] [--secs N] [--kills N] [--work DIR]\n";
+$lib2 &&= abs_path($lib2);
+my @sides = ('perl', 'rust', $lib2 ? 'perl2' : ());
 srand $seed;
 $work //= tempdir('dhs-chaos-XXXXXX', TMPDIR => 1, CLEANUP => 0);
 make_path("$work/build/src", "$work/ledgers");
@@ -159,6 +164,7 @@ my ($wlock_off, $recov_off) = do {
 my $dir = "$work/maps";
 make_path($dir);
 my ($cnt, $ids, $kv) = attach($dir);
+$ids->put($_, 7) for 1000 .. 999 + PREFILL;
 my @lock_files = ((map "$dir/cnt.$_", 0 .. 15), (map "$dir/ids.$_", 0 .. 3), "$dir/kv");
 my %lock_fh = map { open my $fh, '<:raw', $_ or die "$_: $!"; ($_ => $fh) } @lock_files;
 
@@ -185,7 +191,7 @@ sub spawn {
     my ($kind, $slot) = @_;
     my ($lang, @cmd, @ledgers);
     if ($kind eq 'perl-writer' || $kind eq 'perl-reader') {
-        $lang = 'perl';
+        $lang = $lib2 && $slot % 2 ? 'perl2' : 'perl';
         my $l = new_ledger();
         @ledgers = ($l);
         @cmd = ($^X, $self, $kind, $dir, $l, ($kind eq 'perl-writer' ? "p$slot" . "i$ledger_seq" : ()));
@@ -204,9 +210,10 @@ sub spawn {
     my $pid = fork // die "fork: $!";
     unless ($pid) {
         open STDERR, '>>', "$work/stderr.log";
+        $ENV{PERL5LIB} = join ':', "$lib2/blib/lib", "$lib2/blib/arch", $ENV{PERL5LIB} // () if $lang eq 'perl2';
         exec @cmd or die "exec @cmd: $!";
     }
-    push @all_ledgers, map { { path => $_, kind => $kind, pid => $pid } } @ledgers;
+    push @all_ledgers, map { { path => $_, kind => $kind, lang => $lang, pid => $pid } } @ledgers;
     $proc{$pid} = { kind => $kind, slot => $slot, lang => $lang, ledgers => \@ledgers,
                     progress => -1, since => time };
     return $pid;
@@ -228,7 +235,7 @@ sub kill_proc {
 }
 
 my @layout = ((map ['perl-writer', $_], 0, 1), (map ['rust-writer', $_], 0, 1),
-              ['perl-reader', 0], ['rust-reader', 0], ['observer', 0], ['recoverer', 0]);
+              (map ['perl-reader', $_], 0 .. ($lib2 ? 1 : 0)), ['rust-reader', 0], ['observer', 0], ['recoverer', 0]);
 spawn(@$_) for @layout;
 my %victim_weight = ('perl-writer' => 30, 'rust-writer' => 30, recoverer => 16,
                      'perl-reader' => 8, 'rust-reader' => 8, observer => 8);
@@ -245,10 +252,11 @@ sub pick_victim {
 }
 
 my %stopped;
+# Stop every side but the one that is to recover.
 sub stop_side {
-    my ($lang, $except) = @_;
+    my ($keep, $except) = @_;
     for my $try (1 .. 20) {
-        my @pids = grep { $proc{$_}{lang} eq $lang && $_ != $except } keys %proc;
+        my @pids = grep { $proc{$_}{lang} ne $keep && $_ != $except } keys %proc;
         kill 'STOP', @pids;
         sleep 0.02;
         my %held = map { (($_ & 0x7fffffff) => 1) } grep $_ & 0x80000000, values %{ lock_words() };
@@ -297,12 +305,12 @@ sub catch_holding {
     return;
 }
 
-# A dead writer's locks must clear while only the other language runs. When
-# Rust recovers, the recoverer is sometimes left alone and killed while it
-# holds the lock it is repairing.
+# A dead writer's locks must clear while only one other side runs. When Rust
+# recovers, the recoverer is sometimes left alone and killed while it holds the
+# lock it is repairing.
 sub mixed_round {
-    my ($victim, $dead, $paused) = @_;
-    my $recovering_lang = $victim->{lang} eq 'perl' ? 'rust' : 'perl';
+    my ($victim, $dead, $paused, $recovering_lang) = @_;
+    my $pair = "${recovering_lang}_from_$victim->{lang}";
     my %waiting = %$dead;
     my ($rec) = grep $proc{$_}{kind} eq 'recoverer', keys %proc;
     if ($recovering_lang eq 'rust' && $rec && grep m{/(?:cnt|ids)\.}, keys %waiting) {
@@ -336,10 +344,10 @@ sub mixed_round {
         sleep 0.0005;
     }
     if (%waiting) {
-        $stats{"mixed_unrecovered_by_$recovering_lang"}++;
+        $stats{unrecovered}{$pair}++;
         warn "not recovered by $recovering_lang within 10 s: @{[ sort keys %waiting ]}\n";
     } else {
-        $stats{"recovered_by_$recovering_lang"}++;
+        $stats{recovered}{$pair}++;
     }
     cont_side($paused);
 }
@@ -375,11 +383,13 @@ while (time - $t0 < $secs || ($stats{kills} // 0) < $kill_target) {
     my $pid = pick_victim() or next;
     my ($kind, $lang) = @{ $proc{$pid} }{qw(kind lang)};
     my (@held, $paused);
+    my @others = grep $_ ne $lang, @sides;
+    my $recovering = $others[rand @others];
     if ($kind =~ /writer/ && rand() < 0.8) {
         @held = catch_holding($pid);
         if (@held) {
             $stats{kills_aimed_mid_write}++;
-            $paused = stop_side($lang, $pid) or $stats{mixed_inconclusive}++;
+            $paused = stop_side($recovering, $pid) or $stats{mixed_inconclusive}++;
         }
     }
     my $victim = kill_proc($pid);
@@ -389,7 +399,7 @@ while (time - $t0 < $secs || ($stats{kills} // 0) < $kill_target) {
     if (%dead) {
         $stats{kills_holding_lock}++;
         $stats{kills_holding_lock_by}{$kind}++;
-        mixed_round($victim, \%dead, $paused) if $paused;
+        mixed_round($victim, \%dead, $paused, $recovering) if $paused;
     }
     spawn($victim->{kind}, $victim->{slot});
     $next_kill = time + 0.6 + rand 1.2;
@@ -426,6 +436,9 @@ for my $l (@all_ledgers) {
             else { $amb_kv{ 's' . ($in - 2001) }++ }
         }
     }
+    $sum{"$l->{lang}:$l->{kind}:" . L_OPS} += $L->get(L_OPS) // 0;
+    my $v = $L->get(L_VERSION);
+    $sum{"versions:$l->{lang}"}{$v / 100} = 1 if $v;
     $sum{"$l->{kind}:$_"} += $L->get($_) // 0
         for L_OPS, L_TIMEOUTS, L_GAVE_UP, L_READS, L_TORN, L_REGRESS, L_STALE, L_READ_TIMEOUT,
             L_READ_OTHER, L_READ_RESIZED, L_REPAIRED, L_DEAD_SEEN, L_BAD_LIVE, L_BAD_DEAD, L_RECYCLED;
@@ -457,12 +470,15 @@ printf "DHS C tree: %s\nseconds: %.0f  seed: %d  work: %s\n", $dhs, time - $t0, 
 printf "kills: %d  %s\n", $stats{kills}, join ' ', map "$_=$stats{kills_by}{$_}", sort keys %{ $stats{kills_by} };
 printf "kills holding a lock: %d  %s\n", $stats{kills_holding_lock} // 0,
     join ' ', map "$_=$stats{kills_holding_lock_by}{$_}", sort keys %{ $stats{kills_holding_lock_by} || {} };
-printf "mixed recovery: perl recovered rust-dead %d, rust recovered perl-dead %d, inconclusive %d, unrecovered perl %d rust %d\n",
-    map $stats{$_} // 0, qw(recovered_by_perl recovered_by_rust mixed_inconclusive
-                            mixed_unrecovered_by_perl mixed_unrecovered_by_rust);
+printf "DHS loaded: %s\n", join ' ', map { "$_=" . join(',', sort keys %{ $sum{"versions:$_"} || {} }) } grep /perl/, @sides;
+printf "mixed recovery (recoverer_from_victim): %s; inconclusive %d; unrecovered: %s\n",
+    join(' ', map "$_=$stats{recovered}{$_}", sort keys %{ $stats{recovered} || {} }) || 'none',
+    $stats{mixed_inconclusive} // 0,
+    join(' ', map "$_=$stats{unrecovered}{$_}", sort keys %{ $stats{unrecovered} || {} }) || 'none';
 printf "recoverer killed mid-recovery: %d\n", $stats{recoverer_killed_mid_recovery} // 0;
-printf "writer ops: perl %d rust %d; rust timeouts retried %d, gave up (unacknowledged) %d\n",
-    $sum{'perl-writer:' . L_OPS}, $sum{'rust-writer:' . L_OPS}, $sum{'rust-writer:' . L_TIMEOUTS},
+printf "writer ops: %s; rust timeouts retried %d, gave up (unacknowledged) %d\n",
+    join(' ', map { "$_ " . ($sum{"$_:" . ($_ eq 'rust' ? 'rust' : 'perl') . "-writer:" . L_OPS} // 0) } @sides),
+    $sum{'rust-writer:' . L_TIMEOUTS},
     $sum{'rust-writer:' . L_GAVE_UP};
 printf "counters: acked %d, final %d, in flight at a kill %d (applied %d); out of range: %d\n",
     $acked_total, $final_total, $amb_total, $final_total - $acked_total, scalar @count_errors;
@@ -485,6 +501,6 @@ my $regress = $sum{'perl-reader:' . L_REGRESS} + $sum{'rust-reader:' . L_REGRESS
 my $other = $sum{"perl-reader:" . L_READ_OTHER} + $sum{"rust-reader:" . L_READ_OTHER} + $sum{"observer:" . L_READ_OTHER};
 my $fail = @count_errors || $torn || $regress || $other || $prefill_bad || @stalls || @held || $stats{unexpected_exit} || $stats{bad_exit}
     || $sum{'recoverer:' . L_BAD_LIVE} || $sum{'recoverer:' . L_BAD_DEAD}
-    || ($stats{mixed_unrecovered_by_perl} // 0) || ($stats{mixed_unrecovered_by_rust} // 0);
+    || %{ $stats{unrecovered} || {} };
 print $fail ? "RESULT: FAIL\n" : "RESULT: PASS\n";
 exit($fail ? 1 : 0);
