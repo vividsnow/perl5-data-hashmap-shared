@@ -223,12 +223,12 @@ fn proc_state(pid: u32) -> Proc {
     let fields: Vec<&str> = rest.split_whitespace().collect();
     match (fields.first(), fields.get(17).and_then(|t| t.parse::<u32>().ok())) {
         (Some(&"Z"), Some(threads)) if threads > 1 => Proc::Dying,
-        (Some(&"Z"), _) => Proc::Gone,
+        (Some(&"Z"), _) | (Some(&"X"), _) => Proc::Gone,
         _ => Proc::Alive,
     }
 }
 
-fn recoverer(dir: &str, ledger_path: &str, wlock_off: u64) {
+fn recoverer(dir: &str, ledger_path: &str, wlock_off: u64, recov_off: u64) {
     let (cnt, ids, _kv) = attach_tables(dir, false);
     let mut ledger = Ledger::open(ledger_path);
     let mut lane = Lane::new(2).unwrap();
@@ -241,11 +241,12 @@ fn recoverer(dir: &str, ledger_path: &str, wlock_off: u64) {
                 .collect()
         })
         .collect();
-    let word = |f: &std::fs::File| {
+    let read_u32 = |f: &std::fs::File, off: u64| {
         let mut b = [0u8; 4];
-        f.read_at(&mut b, wlock_off).unwrap();
+        f.read_at(&mut b, off).unwrap();
         u32::from_ne_bytes(b)
     };
+    let word = |f: &std::fs::File| read_u32(f, wlock_off);
     while !stop(dir) {
         for (t, (table, _)) in tables.iter().enumerate() {
             for i in 0..table.shards() {
@@ -254,16 +255,25 @@ fn recoverer(dir: &str, ledger_path: &str, wlock_off: u64) {
                 if w1 & 0x8000_0000 == 0 {
                     continue;
                 }
+                let recov = read_u32(f, recov_off);
                 let pid = w1 & 0x7fff_ffff;
+                let raw_before = std::fs::read_to_string(format!("/proc/{pid}/stat"));
                 let before = proc_state(pid);
                 let state = table.shard_writer(i).unwrap();
                 let after = proc_state(pid);
-                if word(f) == w1 {
-                    match state {
-                        Writer::Live if before == Proc::Gone => ledger.add(L_BAD_LIVE, 1),
-                        Writer::Dead if after == Proc::Alive => ledger.add(L_BAD_DEAD, 1),
-                        Writer::Recycled => ledger.add(L_RECYCLED, 1),
-                        _ => {}
+                let raw_after = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+                if word(f) == w1 && read_u32(f, recov_off) == recov {
+                    let bad = match state {
+                        Writer::Live if before == Proc::Gone => Some(L_BAD_LIVE),
+                        Writer::Dead if after == Proc::Alive => Some(L_BAD_DEAD),
+                        _ => None,
+                    };
+                    if let Some(key) = bad {
+                        ledger.add(key, 1);
+                        eprintln!("verdict {state:?} for pid {pid}: /proc before {raw_before:?}, after {raw_after:?}");
+                    }
+                    if state == Writer::Recycled {
+                        ledger.add(L_RECYCLED, 1);
                     }
                 }
                 if matches!(state, Writer::Dead | Writer::Recycled) {
@@ -301,7 +311,7 @@ fn main() {
         }
         "reader" => reader(arg(2), arg(3), false, std::process::id() as u64),
         "observer" => reader(arg(2), arg(3), true, std::process::id() as u64),
-        "recoverer" => recoverer(arg(2), arg(3), arg(4).parse().unwrap()),
+        "recoverer" => recoverer(arg(2), arg(3), arg(4).parse().unwrap(), arg(5).parse().unwrap()),
         "value" => println!("{}", String::from_utf8(make_value(arg(2), arg(3).parse().unwrap())).unwrap()),
         other => panic!("unknown role {other}"),
     }

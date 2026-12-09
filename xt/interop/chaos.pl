@@ -148,12 +148,12 @@ sub run { system(@_) == 0 or die "failed: @_\n" }
 my $rust = "$work/build/target/release/chaos";
 die "value encodings differ\n" unless `$rust value x7 123` eq make_value('x7', 123) . "\n";
 
-my ($wlock_off) = do {
+my ($wlock_off, $recov_off) = do {
     open my $fh, '>', "$work/off.c" or die $!;
-    print $fh qq{#include "shm_api.c"\nint main(void) { printf("%zu\\n", offsetof(ShmHeader, wlock)); return 0; }\n};
+    print $fh qq{#include "shm_api.c"\nint main(void) { printf("%zu %zu\\n", offsetof(ShmHeader, wlock), offsetof(ShmHeader, stat_recoveries)); return 0; }\n};
     close $fh;
     run("cc -std=gnu99 -pthread -I$dhs -o $work/off $work/off.c");
-    `$work/off` =~ /(\d+)/;
+    `$work/off` =~ /(\d+) (\d+)/;
 };
 
 my $dir = "$work/maps";
@@ -199,7 +199,7 @@ sub spawn {
         my $l = new_ledger();
         @ledgers = ($l);
         my $role = { 'rust-reader' => 'reader', observer => 'observer', recoverer => 'recoverer' }->{$kind};
-        @cmd = ($rust, $role, $dir, $l, ($role eq 'recoverer' ? $wlock_off : ()));
+        @cmd = ($rust, $role, $dir, $l, ($role eq 'recoverer' ? ($wlock_off, $recov_off) : ()));
     }
     my $pid = fork // die "fork: $!";
     unless ($pid) {
