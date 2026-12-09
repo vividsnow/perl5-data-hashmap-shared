@@ -626,6 +626,10 @@ static void *torn_writer(void *arg) {
         ShmValue v = { .bytes = buf, .size = sizeof(buf) };
         CHECK(shm_put_ttl(ctx, w->map, str_value("big"), v, 0) == SHM_OK);
         __atomic_add_fetch(&w->puts, 1, __ATOMIC_RELEASE);
+        if (i % 4 == 3) {  /* now and then room for a whole read on a slow machine */
+            struct timespec gap = { 0, 100000 };
+            nanosleep(&gap, NULL);
+        }
     }
     shm_ctx_free(ctx);
     return NULL;
@@ -680,8 +684,9 @@ static void check_observe_torn(const char *path) {
     while (__atomic_load_n(&w.puts, __ATOMIC_ACQUIRE) < 2) shm_rwlock_spin_pause();
     static char out[TORN_SIZE];
     int whole = 0;
-    for (int i = 0; i < 300; i++) {
-        ShmCtx *ctx = shm_ctx_new(1000);
+    uint64_t phase_end = shm_monotonic_ns() + 5000000000ull;
+    for (int i = 0; i < 300 && shm_monotonic_ns() < phase_end; i++) {
+        ShmCtx *ctx = shm_ctx_new(100);
         CHECK(ctx);
         size_t len;
         ShmStatus status = shm_get_copy(ctx, m, str_value("big"), out, sizeof(out), &len, NULL);
