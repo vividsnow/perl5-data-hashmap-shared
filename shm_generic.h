@@ -462,7 +462,6 @@ typedef struct {
     uint64_t   sect_bytes;     /* string bytes hashed, stored, compared or copied out
                                   under this write lock */
     volatile int *sig_count;   /* the interpreter's PL_sig_pending */
-    int        sig_seen;       /*   as this write lock found it */
     uint64_t   reclaim_kept;   /* expired slot the last flush kept, table_gen << 32 | slot;
                                   UINT64_MAX if none */
     uint64_t   deadline_ns;   /* 0 for Perl's unbounded waits */
@@ -485,9 +484,11 @@ typedef struct ShmHandle_s {
 
 /* ---- Signals held across a long pass ----
  * Perl croaks from its C signal handler once 120 signals are pending, stranding
- * a held write lock.  A write blocks signals once one arrives (shm_sig_check),
- * or before a step over this many slots or SHM_SIG_HOLD_BYTES of strings; never
- * before taking the lock, or a waiter cannot be killed. */
+ * a held write lock, counting from the start of the XS call.  A write blocks
+ * signals once one is pending (shm_sig_check), checked as it takes the lock and
+ * then at least every few entries, or before a step over this many slots or
+ * SHM_SIG_HOLD_BYTES of strings; never before taking the lock, or a waiter cannot
+ * be killed. */
 #define SHM_SIG_HOLD_MIN 4096u
 #define SHM_SIG_HOLD_BYTES ((uint64_t)SHM_SIG_HOLD_MIN << 8)
 #define SHM_SIG_CHECK_SLOTS 255u    /* masks: a slot scan checks every 256th slot, */
@@ -509,7 +510,7 @@ static inline void shm_sig_hold(ShmHandle *h, uint32_t work) {
     if (work >= SHM_SIG_HOLD_MIN && !h->ctx.sig_held) shm_sig_block(h);
 }
 static inline __attribute__((always_inline)) void shm_sig_check(ShmHandle *h) {
-    if (__builtin_expect(*h->ctx.sig_count != h->ctx.sig_seen, 0) && !h->ctx.sig_held) shm_sig_block(h);
+    if (__builtin_expect(*h->ctx.sig_count != 0, 0) && !h->ctx.sig_held) shm_sig_block(h);
 }
 static inline void shm_sig_check_every(ShmHandle *h, uint32_t done, uint32_t mask) {
     if (!(done & mask)) shm_sig_check(h);
@@ -840,7 +841,7 @@ static inline int shm_recover_stale_lock(ShmHandle *h, uint32_t observed_wlock) 
         return 0;
     }
     __atomic_store_n(&ent->owner_token, h->ctx.token, __ATOMIC_RELEASE);
-    h->ctx.sig_seen = *h->ctx.sig_count;
+    shm_sig_check(h);
     shm_sig_hold(h, hdr->table_cap);
     /* Even out the dead writer's seq first so readers proceed: the repair below
      * touches nothing lock-free readers read.  A resize does: finish it, seq odd. */
@@ -1190,9 +1191,9 @@ static inline int shm_rwlock_wrlock(ShmHandle *h) {
         if (__atomic_load_n(&hdr->slotless_rdepth, __ATOMIC_SEQ_CST) != 0)
             busy = 1;
         if (!busy) {
+            shm_sig_check(h);
             if (h->ctx.occ_sweep_in-- == 0) { h->ctx.occ_sweep_in = SHM_OCC_SWEEP_EVERY; shm_occ_sweep(h); }
             h->ctx.sect_bytes = 0;
-            h->ctx.sig_seen = *h->ctx.sig_count;
             return 1;
         }
         if (shm_wait_expired(h)) {

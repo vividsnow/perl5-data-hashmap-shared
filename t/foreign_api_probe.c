@@ -1069,6 +1069,39 @@ static void check_lock_tools(const char *dir) {
 
 /* A lane past its deadline before it locks still takes a free lock, and still
  * times out on a held one. */
+static int alrm_blocked(void) {
+    sigset_t mask;
+    CHECK(pthread_sigmask(SIG_BLOCK, NULL, &mask) == 0);
+    return sigismember(&mask, SIGALRM);
+}
+
+/* A write holds signals as it takes the lock if one is pending, and at its next
+ * check once one arrives. */
+static void check_pending_signal(const char *path) {
+    alarm(15);
+    ShmMapping *m;
+    CHECK(shm_attach(path, SHM_II, NULL, &m) == SHM_OK);
+    ShmCtx *ctx = shm_ctx_new(0);
+    CHECK(ctx);
+    ShmHandle *h;
+    CHECK(start_op(ctx, m, int_value(1), SHM_OP_WRITE, NULL, &h) == SHM_OK);
+    volatile int pending = 0;
+    h->ctx.sig_count = &pending;
+    for (int before = 0; before < 2; before++) {
+        pending = before;
+        CHECK(shm_rwlock_wrlock(h));
+        CHECK(h->ctx.sig_held == before && alrm_blocked() == before);
+        pending = 1;
+        shm_sig_check(h);
+        CHECK(h->ctx.sig_held && alrm_blocked());
+        shm_rwlock_wrunlock(h);
+        CHECK(!h->ctx.sig_held && !alrm_blocked());
+    }
+    h->ctx.sig_count = &shm_sig_none;
+    shm_ctx_free(ctx);
+    shm_detach(m);
+}
+
 static void check_late_lock(const char *path) {
     alarm(15);
     ShmMapping *m;
@@ -1174,6 +1207,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "add")) check_add(argv[2]);
     else if (!strcmp(argv[1], "lock-tools")) check_lock_tools(argv[2]);
     else if (!strcmp(argv[1], "late-lock")) check_late_lock(argv[2]);
+    else if (!strcmp(argv[1], "pending-signal")) check_pending_signal(argv[2]);
 #ifdef __linux__
     else if (!strcmp(argv[1], "reaped-holder")) check_reaped_holder(argv[2]);
 #else

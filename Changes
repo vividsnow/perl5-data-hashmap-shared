@@ -15,6 +15,8 @@ Revision history for Data-HashMap-Shared
             passed still takes a free lock instead of returning SHM_TIMEOUT.
           - A lock holder reaped while another process checks whether it is
             alive is now judged dead at once, instead of after another wait.
+          - A long write interrupted by a fast signal timer no longer leaves its
+            lock held when a signal was already pending as it began.
           - C API: SHM_API_VERSION is 5.
 
 0.24      2026-12-08

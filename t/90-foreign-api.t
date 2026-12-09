@@ -325,6 +325,12 @@ for my $mode (qw(writer reader)) {
 }
 
 {
+    Data::HashMap::Shared::II->new("$dir/pending", 64);
+    is system(@runner, $probe, 'pending-signal', "$dir/pending"), 0,
+        'a write holds signals for one already pending when it took the lock';
+}
+
+{
     my $prefix = "$dir/race";
     my $set = Data::HashMap::Shared::SS->new_sharded($prefix, 4, 8192, 8000, 300);
     pipe my $gate_r, my $gate_w or die "pipe: $!";
