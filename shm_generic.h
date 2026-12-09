@@ -599,9 +599,9 @@ static inline int shm_pid_reaped(uint32_t pid) {
     return kill((pid_t)pid, 0) == -1 && errno == ESRCH;
 }
 
-/* kill(pid,0) succeeds for an unreaped zombie.  An unreadable /proc says "not a
- * zombie", never force-recovering a possibly-live holder, unless the pid was
- * reaped since the caller's kill(0). */
+/* kill(pid,0) succeeds for an unreaped zombie, and for one being reaped (state
+ * X).  An unreadable /proc says "not a zombie", never force-recovering a
+ * possibly-live holder, unless the pid was reaped since the caller's kill(0). */
 static __attribute__((noinline, cold)) int shm_pid_is_zombie(uint32_t pid) {
     char path[32], buf[1024];
     snprintf(path, sizeof(path), "/proc/%u/stat", (unsigned)pid);
@@ -613,7 +613,9 @@ static __attribute__((noinline, cold)) int shm_pid_is_zombie(uint32_t pid) {
     buf[n] = '\0';
     /* "pid (comm) state ... num_threads"; comm may contain ')' */
     char *p = strrchr(buf, ')');
-    if (!p || p[1] != ' ' || p[2] != 'Z') return 0;
+    if (!p || p[1] != ' ') return 0;
+    if (p[2] == 'X') return 1;
+    if (p[2] != 'Z') return 0;
     p += 2;
     for (int field = 3; field < 20; field++) {
         p = strchr(p, ' ');

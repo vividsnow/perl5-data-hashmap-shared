@@ -86,10 +86,17 @@ static void *orphan_writer(void *arg) {
     _exit(0);
 }
 
-static pid_t reap_at_stat;
+static pid_t reap_at_stat, reaping_at_stat;
+
+static int is_stat_of(const char *path, pid_t pid) {
+    char stat_path[32];
+    snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", (int)pid);
+    return pid && !strcmp(path, stat_path);
+}
 
 /* Opening /proc/<reap_at_stat>/stat reaps that zombie first and then fails, as
- * when its parent reaps it between a liveness check's kill(0) and its read. */
+ * when its parent reaps it between a liveness check's kill(0) and its read.
+ * /proc/<reaping_at_stat>/stat reads as the kernel shows a zombie being reaped. */
 int open(const char *path, int flags, ...) {
     mode_t mode = 0;
     if (flags & O_CREAT) {
@@ -98,16 +105,21 @@ int open(const char *path, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    if (reap_at_stat) {
-        char stat_path[32];
-        snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", (int)reap_at_stat);
-        if (!strcmp(path, stat_path)) {
-            int wstatus;
-            waitpid(reap_at_stat, &wstatus, 0);
-            reap_at_stat = 0;
-            errno = ENOENT;
-            return -1;
-        }
+    if (is_stat_of(path, reap_at_stat)) {
+        int wstatus;
+        waitpid(reap_at_stat, &wstatus, 0);
+        reap_at_stat = 0;
+        errno = ENOENT;
+        return -1;
+    }
+    if (is_stat_of(path, reaping_at_stat)) {
+        int fds[2];
+        if (pipe(fds)) return -1;
+        dprintf(fds[1], "%d (probe) X 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 1\n",
+                (int)reaping_at_stat);
+        close(fds[1]);
+        reaping_at_stat = 0;
+        return fds[0];
     }
     return (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
 }
@@ -137,7 +149,7 @@ static pid_t zombie_child(void) {
     return child;
 }
 
-/* A holder reaped between the liveness check's kill(0) and its /proc read is dead. */
+/* A holder reaped, or being reaped, while its liveness is checked is dead. */
 static void check_reaped_holder(const char *path) {
     alarm(15);
     pid_t child = zombie_child();
@@ -157,8 +169,14 @@ static void check_reaped_holder(const char *path) {
     __atomic_store_n(&m->hdr->wlock, 0, __ATOMIC_SEQ_CST);
 
     child = zombie_child();
+    reaping_at_stat = child;
     CHECK(!shm_pid_alive((uint32_t)child));
+    CHECK(!reaping_at_stat);
     int wstatus;
+    CHECK(waitpid(child, &wstatus, 0) == child);
+
+    child = zombie_child();
+    CHECK(!shm_pid_alive((uint32_t)child));
     CHECK(waitpid(child, &wstatus, 0) == child);
     CHECK(shm_pid_alive((uint32_t)getpid()));
     shm_detach(m);
