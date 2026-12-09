@@ -595,16 +595,21 @@ static inline void shm_rwlock_spin_pause(void) {
 #define SHM_RWLOCK_PID_MASK   0x7FFFFFFFU
 #define SHM_RWLOCK_WR(pid)    (SHM_RWLOCK_WRITER_BIT | ((uint32_t)(pid) & SHM_RWLOCK_PID_MASK))
 
+static inline int shm_pid_reaped(uint32_t pid) {
+    return kill((pid_t)pid, 0) == -1 && errno == ESRCH;
+}
+
 /* kill(pid,0) succeeds for an unreaped zombie.  An unreadable /proc says "not a
- * zombie", never force-recovering a possibly-live holder. */
-static inline int shm_pid_is_zombie(uint32_t pid) {
+ * zombie", never force-recovering a possibly-live holder, unless the pid was
+ * reaped since the caller's kill(0). */
+static __attribute__((noinline, cold)) int shm_pid_is_zombie(uint32_t pid) {
     char path[32], buf[1024];
     snprintf(path, sizeof(path), "/proc/%u/stat", (unsigned)pid);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
+    if (fd < 0) return shm_pid_reaped(pid);
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
-    if (n <= 0) return 0;
+    if (n <= 0) return shm_pid_reaped(pid);
     buf[n] = '\0';
     /* "pid (comm) state ... num_threads"; comm may contain ')' */
     char *p = strrchr(buf, ')');
@@ -784,9 +789,9 @@ static inline int shm_wrlock_claim_idle(ShmWrlockMap *entry, uint64_t *claimed) 
 }
 
 /* 1 if alive or unknown.  A recycled pid reads alive until that process exits. */
-static inline int shm_pid_alive(uint32_t pid) {
+static __attribute__((noinline, cold)) int shm_pid_alive(uint32_t pid) {
     if (pid == 0) return 0; /* kill(0,0) would ask about our process group */
-    if (kill((pid_t)pid, 0) == -1 && errno == ESRCH) return 0;
+    if (shm_pid_reaped(pid)) return 0;
     return !shm_pid_is_zombie(pid);
 }
 

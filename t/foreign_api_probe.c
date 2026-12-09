@@ -1,4 +1,5 @@
 #include "shm_api.c"
+#include <stdarg.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -85,6 +86,32 @@ static void *orphan_writer(void *arg) {
     _exit(0);
 }
 
+static pid_t reap_at_stat;
+
+/* Opening /proc/<reap_at_stat>/stat reaps that zombie first and then fails, as
+ * when its parent reaps it between a liveness check's kill(0) and its read. */
+int open(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (reap_at_stat) {
+        char stat_path[32];
+        snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", (int)reap_at_stat);
+        if (!strcmp(path, stat_path)) {
+            int wstatus;
+            waitpid(reap_at_stat, &wstatus, 0);
+            reap_at_stat = 0;
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
+}
+
 static int leader_gone(pid_t pid) {
     char path[64], buf[4096];
     snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
@@ -100,6 +127,41 @@ static int leader_gone(pid_t pid) {
         usleep(10000);
     }
     return 0;
+}
+
+static pid_t zombie_child(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) _exit(0);
+    CHECK(leader_gone(child));
+    return child;
+}
+
+/* A holder reaped between the liveness check's kill(0) and its /proc read is dead. */
+static void check_reaped_holder(const char *path) {
+    alarm(15);
+    pid_t child = zombie_child();
+    reap_at_stat = child;
+    CHECK(!shm_pid_alive((uint32_t)child));
+    CHECK(!reap_at_stat);
+
+    ShmMapping *m;
+    CHECK(shm_attach(path, SHM_II, NULL, &m) == SHM_OK);
+    child = zombie_child();
+    __atomic_store_n(&m->hdr->wlock, SHM_RWLOCK_WR((uint32_t)child), __ATOMIC_SEQ_CST);
+    reap_at_stat = child;
+    ShmWriterState state = SHM_WRITER_LIVE;
+    CHECK(shm_writer_state(m, &state) == SHM_OK);
+    CHECK(!reap_at_stat);
+    CHECK(state == SHM_WRITER_DEAD);
+    __atomic_store_n(&m->hdr->wlock, 0, __ATOMIC_SEQ_CST);
+
+    child = zombie_child();
+    CHECK(!shm_pid_alive((uint32_t)child));
+    int wstatus;
+    CHECK(waitpid(child, &wstatus, 0) == child);
+    CHECK(shm_pid_alive((uint32_t)getpid()));
+    shm_detach(m);
 }
 
 /* A leader that called pthread_exit is a zombie while its other threads run. */
@@ -1094,6 +1156,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "add")) check_add(argv[2]);
     else if (!strcmp(argv[1], "lock-tools")) check_lock_tools(argv[2]);
     else if (!strcmp(argv[1], "late-lock")) check_late_lock(argv[2]);
+#ifdef __linux__
+    else if (!strcmp(argv[1], "reaped-holder")) check_reaped_holder(argv[2]);
+#else
+    else if (!strcmp(argv[1], "reaped-holder")) return 0;
+#endif
     else if (!strcmp(argv[1], "observe")) check_observe(argv[2]);
     else if (!strcmp(argv[1], "observe-stale")) check_observe_stale(argv[2]);
     else if (!strcmp(argv[1], "observe-timeout")) check_observe_timeout(argv[2]);

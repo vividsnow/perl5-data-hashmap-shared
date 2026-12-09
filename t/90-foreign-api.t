@@ -319,6 +319,12 @@ for my $mode (qw(writer reader)) {
 }
 
 {
+    Data::HashMap::Shared::II->new("$dir/reaped", 64);
+    is system(@runner, $probe, 'reaped-holder', "$dir/reaped"), 0,
+        'a holder reaped while its liveness is checked is judged dead';
+}
+
+{
     my $prefix = "$dir/race";
     my $set = Data::HashMap::Shared::SS->new_sharded($prefix, 4, 8192, 8000, 300);
     pipe my $gate_r, my $gate_w or die "pipe: $!";
