@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define SHM_API_VERSION 3u
+#define SHM_API_VERSION 4u
 #define SHM_API_LAYOUT_VERSION 10u
 #define SHM_API_DEFAULT_TIMEOUT_MS 5000u
 #define SHM_API_DEFAULT_TTL UINT32_MAX
@@ -29,7 +29,8 @@ typedef enum {
     SHM_NOMEM,
     SHM_IO,
     SHM_READONLY,
-    SHM_EXISTS
+    SHM_EXISTS,
+    SHM_STALE
 } ShmStatus;
 
 typedef enum {
@@ -41,7 +42,8 @@ typedef enum {
 
 enum {
     SHM_ATTACH_READONLY = 1u << 0,
-    SHM_ATTACH_EXPECT_INODE = 1u << 1
+    SHM_ATTACH_EXPECT_INODE = 1u << 1,
+    SHM_ATTACH_OBSERVE = 1u << 2
 };
 
 typedef struct {
@@ -62,8 +64,11 @@ typedef struct {
 uint32_t shm_api_version(void);
 
 /* Link one copy of shm_api.c per process, never beside the Perl module.
- * Attach existing files. Zero options attach a live read/write map. A PROT_READ
- * view requires a frozen map. The caller releases an owned mapping or table.
+ * Attach existing files. Zero options attach a live read/write map.
+ * SHM_ATTACH_READONLY gives a PROT_READ view of a frozen map. SHM_ATTACH_OBSERVE
+ * gives a PROT_READ view of any map whose reads never write, lock or recover:
+ * they retry until the lane deadline (SHM_TIMEOUT) and return SHM_STALE for a
+ * dead writer's update. The caller releases an owned mapping or table.
  * After an attach, fork children must exec before using the API. */
 ShmStatus shm_attach(const char *path, ShmVariant variant, const ShmAttachOptions *options,
                      ShmMapping **out);

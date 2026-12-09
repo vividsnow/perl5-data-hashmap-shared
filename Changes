@@ -1,5 +1,12 @@
 Revision history for Data-HashMap-Shared
 
+0.26      (unreleased)
+          - C API: SHM_ATTACH_OBSERVE attaches any map read-only; its reads
+            never write, lock or recover and return SHM_STALE for a dead
+            writer's unfinished update. SHM_API_VERSION is 4.
+          - C API: a read with a timeout now ends at its deadline instead of
+            overrunning it by several milliseconds.
+
 0.25      2026-12-09
           - C API: new shm_add_ttl, insert only if absent or expired
             (SHM_EXISTS otherwise); SHM_API_VERSION is 3.

@@ -1,7 +1,7 @@
 package Data::HashMap::Shared;
 use strict;
 use warnings;
-our $VERSION = '0.25';
+our $VERSION = '0.26';
 
 require XSLoader;
 XSLoader::load('Data::HashMap::Shared', $VERSION);
@@ -487,6 +487,13 @@ frozen map with C<SHM_ATTACH_READONLY>. Attachment returns C<SHM_INVALID>
 if the map or shard filename itself is a symlink, C<SHM_AGAIN> while a
 map is still being created or a frozen map still has a write in flight,
 and C<SHM_CORRUPT> for a header an interrupted create left half written.
+
+C<SHM_ATTACH_OBSERVE> maps any map, live or frozen, read-only for a
+process that must never change it. Its reads take no lock and no reader
+slot, set no LRU bit and never recover a dead writer: a read torn by a
+concurrent write is retried until the lane's deadline, then returns
+C<SHM_TIMEOUT>, and an update a dead writer left unfinished returns
+C<SHM_STALE> until a writer recovers it. Writes return C<SHM_READONLY>.
 
 Share mappings and tables across threads and give each lane its own
 C<ShmCtx>. Keep the table alive during C<shm_route>; the returned mapping

@@ -441,6 +441,13 @@ DESCRIPTION
     created or a frozen map still has a write in flight, and "SHM_CORRUPT" for
     a header an interrupted create left half written.
 
+    "SHM_ATTACH_OBSERVE" maps any map, live or frozen, read-only for a process
+    that must never change it. Its reads take no lock and no reader slot, set
+    no LRU bit and never recover a dead writer: a read torn by a concurrent
+    write is retried until the lane's deadline, then returns "SHM_TIMEOUT",
+    and an update a dead writer left unfinished returns "SHM_STALE" until a
+    writer recovers it. Writes return "SHM_READONLY".
+
     Share mappings and tables across threads and give each lane its own
     "ShmCtx". Keep the table alive during "shm_route"; the returned mapping
     has its own reference, outlives the table, and is released with

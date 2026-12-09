@@ -417,6 +417,7 @@ struct ShmMapping {
     uint32_t refs;
     uint32_t fork_gen;
     uint8_t readonly;
+    uint8_t observe;       /* a PROT_READ view of a live map: never writes or recovers */
     uint8_t routing;
 };
 #ifndef SHM_API_H
@@ -1233,7 +1234,7 @@ static inline int shm_write_allowed(ShmHandle *h, int exclusive) {
  * False if seq moved since s was sampled, so the writer was alive after all. */
 static inline int shm_seq_stuck(ShmHandle *h, uint32_t s) {
     if (__atomic_load_n(&h->mapping->hdr->seq, __ATOMIC_ACQUIRE) != s) return 0;
-    if (h->ctx.deadline_ns) h->ctx.error = EILSEQ;
+    if (h->ctx.deadline_ns) h->ctx.error = h->mapping->observe ? ESTALE : EILSEQ;
     return 1;
 }
 
@@ -1245,8 +1246,8 @@ static inline uint32_t shm_seqlock_read_begin(ShmHandle *h) {
         if (__builtin_expect((s & 1) == 0, 1)) return s;
         if (__builtin_expect(spin < budget, 1)) {
             shm_rwlock_spin_pause();
-            spin++;
-            continue;
+            /* A bounded lane checks liveness and its deadline while it spins. */
+            if (++spin % 1024 || !h->ctx.deadline_ns) continue;
         }
         /* Prolonged odd seq -- check for dead writer */
         uint32_t val = __atomic_load_n(&hdr->wlock, __ATOMIC_ACQUIRE);
@@ -1270,7 +1271,13 @@ static inline uint32_t shm_seqlock_read_begin(ShmHandle *h) {
             continue;
         }
         if (shm_wait_expired(h)) return s;
+        if (spin < budget) continue;
         struct timespec ts = {0, 1000000};
+        if (h->ctx.deadline_ns) {
+            uint64_t now = shm_monotonic_ns();
+            if (now < h->ctx.deadline_ns && h->ctx.deadline_ns - now < 1000000)
+                ts.tv_nsec = (long)(h->ctx.deadline_ns - now);
+        }
         nanosleep(&ts, NULL);
         spin = 0;
         budget = 2000;
@@ -3863,6 +3870,7 @@ static int SHM_FN(get)(ShmHandle *h,
             if (!shm_rwlock_rdlock(h)) return 0;
             locked = 1;
         }
+        if (pass && h->ctx.readonly && shm_wait_expired(h)) return 0;
         uint32_t seq = shm_seqlock_read_begin(h);
         if (h->ctx.error) SHM_GET_RETURN(0);
 
@@ -3976,6 +3984,7 @@ static int SHM_FN(exists)(ShmHandle *h,
             if (!shm_rwlock_rdlock(h)) return 0;
             locked = 1;
         }
+        if (pass && h->ctx.readonly && shm_wait_expired(h)) return 0;
         uint32_t seq = shm_seqlock_read_begin(h);
         if (h->ctx.error) {
             if (locked) shm_rwlock_rdunlock(h);

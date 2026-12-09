@@ -191,7 +191,7 @@ static void check_odd_frozen(const char *path) {
 }
 
 static const char *const status_names[] = { "ok", "miss", "too-large", "incompatible", "corrupt",
-    "timeout", "again", "invalid", "nomem", "io", "readonly", "exists" };
+    "timeout", "again", "invalid", "nomem", "io", "readonly", "exists", "stale" };
 
 static void expect_status(const char *what, ShmStatus status, const char *expected) {
     CHECK((size_t)status < sizeof(status_names) / sizeof(status_names[0]));
@@ -452,6 +452,259 @@ static void check_add_race(const char *prefix, const char *tag) {
     shm_table_free(table);
 }
 
+static const ShmAttachOptions observe = { .flags = SHM_ATTACH_OBSERVE };
+
+static ShmMapping *observe_in(const char *dir, const char *name, ShmVariant variant) {
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    CHECK(n > 0 && (size_t)n < sizeof(path));
+    ShmMapping *m;
+    CHECK(shm_attach(path, variant, &observe, &m) == SHM_OK);
+    CHECK(m->readonly && m->observe);
+    return m;
+}
+
+static void expect_ss(ShmCtx *ctx, ShmMapping *m, const char *key, const char *value) {
+    char out[64];
+    size_t len;
+    expect_status(key, shm_get_copy(ctx, m, str_value(key), out, sizeof(out), &len, NULL),
+                  value ? "ok" : "miss");
+    if (value) CHECK(len == strlen(value) && !memcmp(out, value, len));
+}
+
+static void check_observe(const char *dir) {
+    CHECK(shm_api_version() == 4);
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/obs-lru", dir);
+    CHECK(n > 0 && (size_t)n < sizeof(path));
+    ShmAttachOptions both = { .flags = SHM_ATTACH_OBSERVE | SHM_ATTACH_READONLY };
+    ShmMapping *m;
+    CHECK(shm_attach(path, SHM_SS, &both, &m) == SHM_INVALID && !m);
+
+    ShmCtx *ctx = shm_ctx_new(200);
+    CHECK(ctx);
+    m = observe_in(dir, "obs-lru", SHM_SS);
+    expect_ss(ctx, m, "a", "alpha");
+    expect_ss(ctx, m, "b", "beta");
+    expect_ss(ctx, m, "gone", NULL);
+    expect_ss(ctx, m, "none", NULL);
+    CHECK(shm_exists(ctx, m, str_value("a")) == SHM_OK);
+    char tiny[2];
+    size_t len = 0;
+    CHECK(shm_get_copy(ctx, m, str_value("a"), tiny, sizeof(tiny), &len, NULL) == SHM_TOO_LARGE && len == 5);
+    expect_status("put", shm_put_ttl(ctx, m, str_value("a"), str_value("x"), 0), "readonly");
+    expect_status("add", shm_add_ttl(ctx, m, str_value("c"), str_value("x"), 0), "readonly");
+    expect_status("delete", shm_delete(ctx, m, str_value("a")), "readonly");
+    CHECK(shm_ctx_slots_in_use(ctx) == 0);
+    CHECK(shm_ctx_release_all(ctx) == SHM_OK);
+    shm_detach(m);
+
+    /* The observer follows growth and sees a same-process writer as live. */
+    ShmMapping *obs = observe_in(dir, "obs-grow", SHM_II);
+    ShmMapping *rw = attach_in(dir, "obs-grow", SHM_II);
+    CHECK(obs != rw);
+    uint32_t cap = obs->hdr->table_cap;
+    int64_t value;
+    CHECK(shm_get_copy(ctx, obs, int_value(1), &value, sizeof(value), NULL, NULL) == SHM_MISS);
+    ShmCtx *writer = shm_ctx_new(0);
+    CHECK(writer);
+    for (int64_t k = 0; k < 5000; k++)
+        CHECK(shm_put_ttl(writer, rw, int_value(k), int_value(k * 3), 0) == SHM_OK);
+    CHECK(obs->hdr->table_cap > cap);
+    for (int64_t k = 0; k < 5000; k++)
+        CHECK(shm_get_copy(ctx, obs, int_value(k), &value, sizeof(value), NULL, NULL) == SHM_OK &&
+              value == k * 3);
+    ShmHandle *h;
+    CHECK(start_op(writer, rw, int_value(1), SHM_OP_WRITE, NULL, &h) == SHM_OK);
+    CHECK(shm_rwlock_wrlock(h));
+    shm_seqlock_write_begin(&rw->hdr->seq);
+    ShmCtx *quick = shm_ctx_new(50);
+    CHECK(quick);
+    expect_status("own lane writing", shm_get_copy(quick, obs, int_value(1), &value, sizeof(value), NULL, NULL),
+                  "timeout");
+    shm_seqlock_write_end(&rw->hdr->seq);
+    shm_rwlock_wrunlock(h);
+    CHECK(shm_get_copy(quick, obs, int_value(1), &value, sizeof(value), NULL, NULL) == SHM_OK && value == 3);
+    shm_ctx_free(quick);
+    shm_ctx_free(writer);
+    shm_detach(rw);
+    shm_detach(obs);
+
+    n = snprintf(path, sizeof(path), "%s/obs-set", dir);
+    CHECK(n > 0 && (size_t)n < sizeof(path));
+    ShmTable *table;
+    CHECK(shm_attach_sharded(path, SHM_SS, &observe, &table) == SHM_OK);
+    for (int i = 0; i < 16; i++) {
+        char key[16], want[16];
+        snprintf(key, sizeof(key), "k%d", i);
+        snprintf(want, sizeof(want), "v%d", i);
+        CHECK(shm_route_borrowed(table, str_value(key), &m) == SHM_OK && m->observe);
+        expect_ss(ctx, m, key, want);
+    }
+    shm_table_free(table);
+
+    m = observe_in(dir, "frozen", SHM_II);
+    CHECK(shm_get_copy(ctx, m, int_value(1), &value, sizeof(value), NULL, NULL) == SHM_OK && value == 55);
+    shm_detach(m);
+    shm_ctx_free(ctx);
+    CHECK(!shm_attached && registry_count() == 0);
+}
+
+/* A dead writer left seq odd: report it at once and leave it for a writer to recover. */
+static void check_observe_stale(const char *path) {
+    alarm(15);
+    ShmMapping *m;
+    CHECK(shm_attach(path, SHM_II, &observe, &m) == SHM_OK);
+    uint32_t seq = __atomic_load_n(&m->hdr->seq, __ATOMIC_ACQUIRE);
+    uint32_t wlock = __atomic_load_n(&m->hdr->wlock, __ATOMIC_ACQUIRE);
+    CHECK(seq & 1);
+    ShmCtx *ctx = shm_ctx_new(5000);
+    CHECK(ctx);
+    int64_t value;
+    uint64_t t0 = shm_monotonic_ns();
+    expect_status("get", shm_get_copy(ctx, m, int_value(1), &value, sizeof(value), NULL, NULL), "stale");
+    expect_status("exists", shm_exists(ctx, m, int_value(1)), "stale");
+    printf("%llu\n", (unsigned long long)(shm_monotonic_ns() - t0));
+    CHECK(__atomic_load_n(&m->hdr->seq, __ATOMIC_ACQUIRE) == seq);
+    CHECK(__atomic_load_n(&m->hdr->wlock, __ATOMIC_ACQUIRE) == wlock);
+    CHECK(shm_ctx_release_all(ctx) == SHM_OK);
+    shm_ctx_free(ctx);
+    shm_detach(m);
+    alarm(0);
+}
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* A live writer holds seq odd: each read ends at the lane deadline; print the median overshoot. */
+static void check_observe_timeout(const char *path) {
+    alarm(30);
+    ShmMapping *m;
+    CHECK(shm_attach(path, SHM_II, &observe, &m) == SHM_OK);
+    uint32_t seq = __atomic_load_n(&m->hdr->seq, __ATOMIC_ACQUIRE);
+    uint32_t wlock = __atomic_load_n(&m->hdr->wlock, __ATOMIC_ACQUIRE);
+    CHECK(seq & 1);
+    /* 1 ms ends while the reader still spins, 20 ms while it sleeps. */
+    static const uint32_t budgets[] = { 1, 20 };
+    enum { TRIES = 21 };
+    int64_t value;
+    for (size_t b = 0; b < sizeof(budgets) / sizeof(budgets[0]); b++) {
+        uint64_t over[TRIES], budget_ns = budgets[b] * 1000000ull;
+        for (int i = 0; i < TRIES; i++) {
+            ShmCtx *ctx = shm_ctx_new(budgets[b]);
+            CHECK(ctx);
+            uint64_t t0 = shm_monotonic_ns();
+            expect_status("get", shm_get_copy(ctx, m, int_value(1), &value, sizeof(value), NULL, NULL), "timeout");
+            uint64_t spent = shm_monotonic_ns() - t0;
+            CHECK(spent >= budget_ns);
+            over[i] = spent - budget_ns;
+            shm_ctx_free(ctx);
+        }
+        qsort(over, TRIES, sizeof(over[0]), cmp_u64);
+        printf("%s%llu", b ? " " : "", (unsigned long long)over[TRIES / 2]);
+    }
+    printf("\n");
+    CHECK(__atomic_load_n(&m->hdr->seq, __ATOMIC_ACQUIRE) == seq);
+    CHECK(__atomic_load_n(&m->hdr->wlock, __ATOMIC_ACQUIRE) == wlock);
+    shm_detach(m);
+    alarm(0);
+}
+
+#define TORN_SIZE (256 * 1024)
+
+struct TornWriter { ShmMapping *map; int puts, stop; };
+
+static void *torn_writer(void *arg) {
+    struct TornWriter *w = arg;
+    ShmCtx *ctx = shm_ctx_new(0);
+    CHECK(ctx);
+    static char buf[TORN_SIZE];
+    for (unsigned i = 0; !__atomic_load_n(&w->stop, __ATOMIC_RELAXED); i++) {
+        memset(buf, 'a' + i % 26, sizeof(buf));
+        ShmValue v = { .bytes = buf, .size = sizeof(buf) };
+        CHECK(shm_put_ttl(ctx, w->map, str_value("big"), v, 0) == SHM_OK);
+        __atomic_add_fetch(&w->puts, 1, __ATOMIC_RELEASE);
+    }
+    shm_ctx_free(ctx);
+    return NULL;
+}
+
+struct SeqChurn { ShmMapping *map; int ready, stop; };
+
+static void *seq_churn(void *arg) {
+    struct SeqChurn *c = arg;
+    ShmCtx *ctx = shm_ctx_new(0);
+    ShmHandle *h;
+    CHECK(ctx && start_op(ctx, c->map, str_value("big"), SHM_OP_WRITE, NULL, &h) == SHM_OK);
+    CHECK(shm_rwlock_wrlock(h));
+    __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&c->stop, __ATOMIC_RELAXED)) {
+        shm_seqlock_write_begin(&c->map->hdr->seq);
+        shm_seqlock_write_end(&c->map->hdr->seq);
+    }
+    shm_rwlock_wrunlock(h);
+    shm_ctx_free(ctx);
+    return NULL;
+}
+
+/* Under a writer replacing a large value nonstop a read returns one whole version;
+ * under a writer tearing every pass it ends at its deadline. Prints the number of
+ * whole reads and the median overshoot in ns. */
+static void check_observe_torn(const char *path) {
+    alarm(60);
+    struct TornWriter w = { 0 };
+    CHECK(shm_attach(path, SHM_SS, NULL, &w.map) == SHM_OK);
+    ShmMapping *m;
+    CHECK(shm_attach(path, SHM_SS, &observe, &m) == SHM_OK);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, torn_writer, &w) == 0);
+    while (__atomic_load_n(&w.puts, __ATOMIC_ACQUIRE) < 2) shm_rwlock_spin_pause();
+    static char out[TORN_SIZE];
+    int whole = 0;
+    for (int i = 0; i < 300; i++) {
+        ShmCtx *ctx = shm_ctx_new(1000);
+        CHECK(ctx);
+        size_t len;
+        ShmStatus status = shm_get_copy(ctx, m, str_value("big"), out, sizeof(out), &len, NULL);
+        if (status != SHM_TIMEOUT) {
+            expect_status("torn get", status, "ok");
+            CHECK(len == TORN_SIZE);
+            for (size_t j = 1; j < len; j++) CHECK(out[j] == out[0]);
+            whole++;
+        }
+        shm_ctx_free(ctx);
+    }
+    __atomic_store_n(&w.stop, 1, __ATOMIC_RELAXED);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(whole > 0);
+
+    struct SeqChurn churn = { .map = w.map };
+    CHECK(pthread_create(&thread, NULL, seq_churn, &churn) == 0);
+    while (!__atomic_load_n(&churn.ready, __ATOMIC_ACQUIRE)) shm_rwlock_spin_pause();
+    enum { TRIES = 7, BUDGET_MS = 2 };
+    uint64_t over[TRIES];
+    for (int i = 0; i < TRIES; i++) {
+        ShmCtx *ctx = shm_ctx_new(BUDGET_MS);
+        CHECK(ctx);
+        size_t len;
+        uint64_t t0 = shm_monotonic_ns();
+        ShmStatus status = shm_get_copy(ctx, m, str_value("big"), out, sizeof(out), &len, NULL);
+        uint64_t spent = shm_monotonic_ns() - t0;
+        CHECK(status == SHM_TIMEOUT || (status == SHM_OK && len == TORN_SIZE));
+        over[i] = spent > BUDGET_MS * 1000000ull ? spent - BUDGET_MS * 1000000ull : 0;
+        shm_ctx_free(ctx);
+    }
+    __atomic_store_n(&churn.stop, 1, __ATOMIC_RELAXED);
+    CHECK(pthread_join(thread, NULL) == 0);
+    qsort(over, TRIES, sizeof(over[0]), cmp_u64);
+    printf("%d %llu\n", whole, (unsigned long long)over[TRIES / 2]);
+    shm_detach(m);
+    shm_detach(w.map);
+    alarm(0);
+}
+
 static void hold_lock(const char *path, int write) {
     ShmMapping *map;
     CHECK(shm_attach(path, SHM_II, NULL, &map) == SHM_OK);
@@ -520,6 +773,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "sharded-status") && argc == 4) check_sharded_status(argv[2], argv[3]);
     else if (!strcmp(argv[1], "invalid-mutators")) check_invalid_mutators(argv[2]);
     else if (!strcmp(argv[1], "add")) check_add(argv[2]);
+    else if (!strcmp(argv[1], "observe")) check_observe(argv[2]);
+    else if (!strcmp(argv[1], "observe-stale")) check_observe_stale(argv[2]);
+    else if (!strcmp(argv[1], "observe-timeout")) check_observe_timeout(argv[2]);
+    else if (!strcmp(argv[1], "observe-torn")) check_observe_torn(argv[2]);
     else if (!strcmp(argv[1], "add-race") && argc == 4) check_add_race(argv[2], argv[3]);
     else if (!strcmp(argv[1], "attach-race")) check_attach_race(argv[2]);
     else if (!strcmp(argv[1], "attach")) hold_attachment(argv[2]);

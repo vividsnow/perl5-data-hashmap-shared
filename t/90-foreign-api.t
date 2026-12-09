@@ -59,6 +59,24 @@ sub read_probe_line {
     return $line;
 }
 
+# A probe run that prints one line of measurements: (line, exit status).
+sub probe_line {
+    open my $out, '-|', @runner, $probe, @_ or die "$_[0]: $!";
+    my $line = <$out>;
+    close $out;
+    chomp $line if defined $line;
+    return ($line, $?);
+}
+
+sub within {
+    my ($ns, $limit, $what) = @_;
+    SKIP: {
+        skip 'timing under DHS_TEST_RUNNER', 1 if @runner;
+        ok defined $ns && $ns =~ /^\d+$/ && $ns < $limit, $what
+            or diag "$what: " . ($ns // 'no measurement') . ' ns';
+    }
+}
+
 my @types = qw(II IS SI SS);
 my @sets;
 for my $i (0 .. 7) {
@@ -207,13 +225,57 @@ for my $mode (qw(writer reader)) {
     if (defined $ready && $ready eq "ready\n") {
         is system(@runner, $probe, "$mode-timeout", $path), 0,
             "foreign acquisition times out behind a live $mode";
+        if ($mode eq 'writer') {
+            my ($line, $rc) = probe_line('observe-timeout', $path);
+            is $rc, 0, 'an observer times out behind a live writer and leaves its lock alone';
+            my ($spinning, $sleeping) = split ' ', $line // '';
+            within($spinning, 300_000, 'a 1 ms observer ends within 0.3 ms of its deadline');
+            within($sleeping, 300_000, 'a 20 ms observer ends within 0.3 ms of its deadline');
+        }
     }
     kill 'KILL', $pid;
     close $child;
+    if ($mode eq 'writer') {
+        my ($spent, $rc) = probe_line('observe-stale', $path);
+        is $rc, 0, 'an observer reports a dead writer as stale and recovers nothing';
+        within($spent, 2_000_000, 'it reports stale within 2 ms');
+    }
     is $map->put(2, 23), 1, "Perl can write after the foreign $mode exits";
     is $map->get(1), 17, "committed value survived the $mode exit";
     is $map->stat_recoveries, 1, 'Perl recovered the dead C writer' if $mode eq 'writer';
 }
+{
+    my $lru = Data::HashMap::Shared::SS->new("$dir/obs-lru", 64, 32, 300);
+    $lru->put(a => 'alpha');
+    $lru->put(b => 'beta');
+    $lru->put_ttl(gone => 'old', 1);
+    Data::HashMap::Shared::II->new("$dir/obs-grow", 100_000);
+    my $set = Data::HashMap::Shared::SS->new_sharded("$dir/obs-set", 4, 64);
+    $set->put("k$_", "v$_") for 0 .. 15;
+    undef $set;
+    sleep 2;
+    my $before = read_bytes("$dir/obs-lru");
+    is system(@runner, $probe, 'observe', $dir), 0,
+        'an observer reads live, growing, sharded and frozen maps and refuses writes';
+    ok read_bytes("$dir/obs-lru") eq $before, 'observing left the LRU and TTL map byte-identical';
+    is $lru->get('a'), 'alpha', 'Perl still reads the observed map';
+
+    my $odd = "$dir/obs-odd";
+    Data::HashMap::Shared::II->new($odd, 16)->put(1, 17);
+    patch_bytes($odd, 64, pack('L<', 7));
+    my ($spent, $rc) = probe_line('observe-stale', $odd);
+    is $rc, 0, 'an odd sequence with no lock holder is stale to an observer';
+    within($spent, 2_000_000, 'it reports stale within 2 ms');
+
+    my $torn = "$dir/obs-torn";
+    Data::HashMap::Shared::SS->new($torn, 16, 0, 0, 0, 4 << 20);
+    my ($line, $torn_rc) = probe_line('observe-torn', $torn);
+    is $torn_rc, 0, 'reads under a nonstop large-value writer return whole versions';
+    my $torn_over = (split ' ', $line // '')[1];
+    within($torn_over, 1_000_000,
+        'a read torn on every pass still ends within 1 ms of its deadline');
+}
+
 {
     Data::HashMap::Shared::II->new("$dir/add-II", 16);
     Data::HashMap::Shared::IS->new("$dir/add-IS", 16);
