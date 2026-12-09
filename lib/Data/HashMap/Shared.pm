@@ -1,7 +1,7 @@
 package Data::HashMap::Shared;
 use strict;
 use warnings;
-our $VERSION = '0.26';
+our $VERSION = '0.25';
 
 require XSLoader;
 XSLoader::load('Data::HashMap::Shared', $VERSION);
