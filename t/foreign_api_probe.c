@@ -631,6 +631,23 @@ static void *torn_writer(void *arg) {
     return NULL;
 }
 
+struct OddChurn { ShmMapping *map; int ready, stop; };
+
+/* seq odd and moving with no lock holder: every stale check sees it move. */
+static void *odd_churn(void *arg) {
+    struct OddChurn *c = arg;
+    uint32_t *seq = &c->map->hdr->seq;
+    uint32_t s = __atomic_load_n(seq, __ATOMIC_ACQUIRE) | 1;
+    __atomic_store_n(seq, s, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&c->stop, __ATOMIC_RELAXED)) {
+        s += 2;
+        __atomic_store_n(seq, s, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(seq, s + 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
 struct SeqChurn { ShmMapping *map; int ready, stop; };
 
 static void *seq_churn(void *arg) {
@@ -651,7 +668,7 @@ static void *seq_churn(void *arg) {
 
 /* Under a writer replacing a large value nonstop a read returns one whole version;
  * under a writer tearing every pass it ends at its deadline. Prints the number of
- * whole reads and the median overshoot in ns. */
+ * whole reads and the median overshoots in ns, the second with seq odd and moving. */
 static void check_observe_torn(const char *path) {
     alarm(60);
     struct TornWriter w = { 0 };
@@ -698,8 +715,29 @@ static void check_observe_torn(const char *path) {
     }
     __atomic_store_n(&churn.stop, 1, __ATOMIC_RELAXED);
     CHECK(pthread_join(thread, NULL) == 0);
+
+    struct OddChurn odd = { .map = w.map };
+    CHECK(pthread_create(&thread, NULL, odd_churn, &odd) == 0);
+    while (!__atomic_load_n(&odd.ready, __ATOMIC_ACQUIRE)) shm_rwlock_spin_pause();
+    uint64_t odd_over[TRIES];
+    for (int i = 0; i < TRIES; i++) {
+        ShmCtx *ctx = shm_ctx_new(1);
+        CHECK(ctx);
+        size_t len;
+        uint64_t t0 = shm_monotonic_ns();
+        ShmStatus status = shm_get_copy(ctx, m, str_value("big"), out, sizeof(out), &len, NULL);
+        uint64_t spent = shm_monotonic_ns() - t0;
+        CHECK(status == SHM_TIMEOUT || status == SHM_STALE);
+        odd_over[i] = spent > 1000000ull ? spent - 1000000ull : 0;
+        shm_ctx_free(ctx);
+    }
+    __atomic_store_n(&odd.stop, 1, __ATOMIC_RELAXED);
+    CHECK(pthread_join(thread, NULL) == 0);
+
     qsort(over, TRIES, sizeof(over[0]), cmp_u64);
-    printf("%d %llu\n", whole, (unsigned long long)over[TRIES / 2]);
+    qsort(odd_over, TRIES, sizeof(odd_over[0]), cmp_u64);
+    printf("%d %llu %llu\n", whole, (unsigned long long)over[TRIES / 2],
+           (unsigned long long)odd_over[TRIES / 2]);
     shm_detach(m);
     shm_detach(w.map);
     alarm(0);

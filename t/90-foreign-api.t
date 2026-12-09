@@ -271,9 +271,9 @@ for my $mode (qw(writer reader)) {
     Data::HashMap::Shared::SS->new($torn, 16, 0, 0, 0, 4 << 20);
     my ($line, $torn_rc) = probe_line('observe-torn', $torn);
     is $torn_rc, 0, 'reads under a nonstop large-value writer return whole versions';
-    my $torn_over = (split ' ', $line // '')[1];
-    within($torn_over, 1_000_000,
-        'a read torn on every pass still ends within 1 ms of its deadline');
+    my (undef, $torn_over, $odd_over) = split ' ', $line // '';
+    within($torn_over, 1_000_000, 'a read torn on every pass still ends within 1 ms of its deadline');
+    within($odd_over, 1_000_000, 'so does one that keeps seeing an odd seq move with no holder');
 }
 
 {

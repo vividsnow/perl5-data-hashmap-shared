@@ -1260,6 +1260,7 @@ static inline uint32_t shm_seqlock_read_begin(ShmHandle *h) {
                 || !shm_pid_alive(pid)) {
                 if (h->ctx.readonly) {
                     if (shm_seq_stuck(h, s)) return s;
+                    if (shm_wait_expired(h)) return s;
                     continue;
                 }
                 shm_recover_stale_lock(h, val);
@@ -1268,6 +1269,7 @@ static inline uint32_t shm_seqlock_read_begin(ShmHandle *h) {
             }
         } else if (h->ctx.readonly) {
             if (shm_seq_stuck(h, s)) return s;
+            if (shm_wait_expired(h)) return s;
             continue;
         }
         if (shm_wait_expired(h)) return s;
@@ -1275,8 +1277,11 @@ static inline uint32_t shm_seqlock_read_begin(ShmHandle *h) {
         struct timespec ts = {0, 1000000};
         if (h->ctx.deadline_ns) {
             uint64_t now = shm_monotonic_ns();
-            if (now < h->ctx.deadline_ns && h->ctx.deadline_ns - now < 1000000)
-                ts.tv_nsec = (long)(h->ctx.deadline_ns - now);
+            if (now >= h->ctx.deadline_ns) {
+                h->ctx.error = ETIMEDOUT;
+                return s;
+            }
+            if (h->ctx.deadline_ns - now < 1000000) ts.tv_nsec = (long)(h->ctx.deadline_ns - now);
         }
         nanosleep(&ts, NULL);
         spin = 0;
@@ -3768,15 +3773,15 @@ static inline int SHM_FN(put_ttl)(ShmHandle *h,
 /* -1: arena offset out of bounds (a torn record, or corruption). */
 static inline int SHM_FN(key_at)(const ShmHandle *h, const SHM_NODE_TYPE *n,
                                  const char *key_str, uint32_t key_len, uint64_t arena_cap) {
-    uint32_t kl_packed = n->key_len;
+    uint32_t kl_packed = __atomic_load_n(&n->key_len, __ATOMIC_RELAXED);
     uint32_t kl = SHM_STR_LEN(kl_packed);
     if (kl != key_len) return 0;
+    uint32_t koff = __atomic_load_n(&n->key_off, __ATOMIC_RELAXED);
     if (SHM_IS_INLINE(kl_packed)) {
         char ibuf[SHM_INLINE_MAX];
-        shm_inline_read(n->key_off, kl_packed, ibuf);
+        shm_inline_read(koff, kl_packed, ibuf);
         return memcmp(ibuf, key_str, kl) == 0;
     }
-    uint32_t koff = n->key_off;
     if (koff < SHM_ARENA_MIN_ALLOC || (uint64_t)koff + kl > arena_cap) return -1;
     return memcmp(h->mapping->arena + koff, key_str, kl) == 0;
 }
@@ -3890,9 +3895,10 @@ static int SHM_FN(get)(ShmHandle *h,
 
         if (found) {
 #ifdef SHM_VAL_IS_STR
-            uint32_t local_vlen_packed = nodes[local_idx].val_len;
+            /* Atomic so a reload cannot slip past the bounds check below. */
+            uint32_t local_vlen_packed = __atomic_load_n(&nodes[local_idx].val_len, __ATOMIC_RELAXED);
             uint32_t local_vl = SHM_STR_LEN(local_vlen_packed);
-            uint32_t local_voff = nodes[local_idx].val_off;
+            uint32_t local_voff = __atomic_load_n(&nodes[local_idx].val_off, __ATOMIC_RELAXED);
             if (h->ctx.deadline_ns && local_vl > h->ctx.copy_limit) {
                 if (shm_seqlock_read_retry(&hdr->seq, seq)) continue;
                 *out_len = local_vl;
@@ -3923,6 +3929,7 @@ static int SHM_FN(get)(ShmHandle *h,
                         if (!shm_ensure_copy_buf(h, local_vl > 0 ? local_vl : 1)) SHM_GET_RETURN(0);
                         continue;
                     }
+                    /* Racy by design: the bytes are dropped unless the seq recheck passes. */
                     memcpy(h->ctx.copy_buf, h->mapping->arena + local_voff, local_vl);
                 }
             }
