@@ -987,6 +987,43 @@ static void check_lock_tools(const char *dir) {
     CHECK(!shm_attached && registry_count() == 0);
 }
 
+/* A lane past its deadline before it locks still takes a free lock, and still
+ * times out on a held one. */
+static void check_late_lock(const char *path) {
+    alarm(15);
+    ShmMapping *m;
+    CHECK(shm_attach(path, SHM_II, NULL, &m) == SHM_OK);
+    ShmCtx *late = shm_ctx_new(0), *holder = shm_ctx_new(0);
+    CHECK(late && holder);
+    ShmHandle *h, *held;
+    for (int write = 0; write < 2; write++) {
+        CHECK(start_op(late, m, int_value(1), SHM_OP_WRITE, NULL, &h) == SHM_OK);
+        h->ctx.deadline_ns = shm_monotonic_ns() - 1;
+        if (write) {
+            CHECK(shm_rwlock_wrlock(h));
+            CHECK(__atomic_load_n(&m->hdr->wlock, __ATOMIC_SEQ_CST) == SHM_RWLOCK_WR((uint32_t)getpid()));
+            shm_rwlock_wrunlock(h);
+        } else {
+            CHECK(shm_rwlock_rdlock(h));
+            shm_rwlock_rdunlock(h);
+        }
+        CHECK(h->ctx.error == 0);
+
+        CHECK(start_op(holder, m, int_value(1), SHM_OP_WRITE, NULL, &held) == SHM_OK);
+        CHECK(shm_rwlock_wrlock(held));
+        CHECK(start_op(late, m, int_value(1), SHM_OP_WRITE, NULL, &h) == SHM_OK);
+        h->ctx.deadline_ns = shm_monotonic_ns() - 1;
+        CHECK(!(write ? shm_rwlock_wrlock(h) : shm_rwlock_rdlock(h)));
+        CHECK(h->ctx.error == ETIMEDOUT);
+        shm_rwlock_wrunlock(held);
+    }
+    int64_t value;
+    CHECK(shm_incr_by(late, m, int_value(1), 5, &value) == SHM_OK && value == 5);
+    shm_ctx_free(holder);
+    shm_ctx_free(late);
+    shm_detach(m);
+}
+
 static void hold_lock(const char *path, int write) {
     ShmMapping *map;
     CHECK(shm_attach(path, SHM_II, NULL, &map) == SHM_OK);
@@ -1056,6 +1093,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "invalid-mutators")) check_invalid_mutators(argv[2]);
     else if (!strcmp(argv[1], "add")) check_add(argv[2]);
     else if (!strcmp(argv[1], "lock-tools")) check_lock_tools(argv[2]);
+    else if (!strcmp(argv[1], "late-lock")) check_late_lock(argv[2]);
     else if (!strcmp(argv[1], "observe")) check_observe(argv[2]);
     else if (!strcmp(argv[1], "observe-stale")) check_observe_stale(argv[2]);
     else if (!strcmp(argv[1], "observe-timeout")) check_observe_timeout(argv[2]);

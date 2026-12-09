@@ -312,6 +312,13 @@ for my $mode (qw(writer reader)) {
 }
 
 {
+    my $late = Data::HashMap::Shared::II->new("$dir/late", 64);
+    is system(@runner, $probe, 'late-lock', "$dir/late"), 0,
+        'a lane already past its deadline takes a free lock and times out on a held one';
+    is $late->get(1), 5, 'Perl sees the late lane\'s increment';
+}
+
+{
     my $prefix = "$dir/race";
     my $set = Data::HashMap::Shared::SS->new_sharded($prefix, 4, 8192, 8000, 300);
     pipe my $gate_r, my $gate_w or die "pipe: $!";

@@ -11,6 +11,8 @@ Revision history for Data-HashMap-Shared
           - C API: shm_route_index, shm_table_shard and shm_mapping_file expose
             routing and the file a mapping was attached at; shm_writer_state
             and shm_recover_writer judge and repair a dead writer's lock.
+          - C API: an operation that reaches its lock after its deadline has
+            passed still takes a free lock instead of returning SHM_TIMEOUT.
           - C API: SHM_API_VERSION is 5.
 
 0.24      2026-12-08

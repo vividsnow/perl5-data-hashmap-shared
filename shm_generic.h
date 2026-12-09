@@ -1030,7 +1030,7 @@ static inline int shm_rwlock_rdlock(ShmHandle *h) {
     if (!shm_prepare_reader_slot(h)) return 0;
     ShmHeader *hdr = h->mapping->hdr;
     for (int spin = 0; ; spin++) {
-        if (spin <= 1 && shm_wait_expired(h)) return 0;
+        if (spin == 1 && shm_wait_expired(h)) return 0;  /* after a first try, or a restart */
         uint32_t cur = __atomic_load_n(&hdr->wlock, __ATOMIC_ACQUIRE);
         if (cur == 0) {
             shm_rdepth_inc(h);
@@ -1117,7 +1117,7 @@ static inline int shm_rwlock_wrlock(ShmHandle *h) {
     ShmWrlockMap *ent = shm_wrlock_ent_of(h);
     /* Phase 1: exclude other writers. */
     for (int spin = 0; ; spin++) {
-        if (spin <= 1 && shm_wait_expired(h)) return 0;
+        if (spin == 1 && shm_wait_expired(h)) return 0;  /* after a first try, or a restart */
         uint32_t expected = 0;
         shm_wrlock_hold(ent);
         if (__atomic_compare_exchange_n(&hdr->wlock, &expected, mypid,
