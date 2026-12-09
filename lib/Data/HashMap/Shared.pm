@@ -499,9 +499,13 @@ Share mappings and tables across threads and give each lane its own
 C<ShmCtx>. Keep the table alive during C<shm_route>; the returned mapping
 has its own reference, outlives the table, and is released with
 C<shm_detach>. C<shm_route_borrowed> returns a table-owned mapping, valid
-while the table remains attached. A context pins each mapping it uses
-until it is freed or C<shm_ctx_release_all> returns its pins and reader
-slots; operations must return before a context is freed or reused.
+while the table remains attached. C<shm_route_index> names the shard a
+key routes to and C<shm_table_shard> returns a shard by index, also owned
+by the table. C<shm_mapping_file> reports the device and inode a mapping
+was attached at, to detect a file replaced under its path. A context pins
+each mapping it uses until it is freed or C<shm_ctx_release_all> returns
+its pins and reader slots; operations must return before a context is
+freed or reused.
 
 Strings and integers are copied into caller-owned buffers.
 C<SHM_TOO_LARGE> reports a short output buffer, oversized byte keys or
@@ -515,6 +519,14 @@ recovery, can take longer. A lock that needs a reader slot on a shard with
 none free returns C<SHM_AGAIN>, though a lock-free lookup can still
 succeed. C<shm_ctx_slots_in_use> counts a lane's slots and
 C<shm_writer_registry_overflows> counts registry allocation failures.
+
+C<shm_writer_state> judges the write lock as the lock paths do: free, a
+live writer, a dead one, or C<SHM_WRITER_RECYCLED> when the lock names
+this process but no thread of it holds the map, so a dead writer's PID was
+reused. C<shm_recover_writer> repairs a dead writer's lock as a lock path
+would, without a key operation or deadline, and reports whether this call
+did the repair; it returns C<SHM_READONLY> on a read-only or observing
+mapping.
 
 Attach only files from trusted owners on the same architecture and PID
 namespace, and keep the backing file intact while it is mapped. After a

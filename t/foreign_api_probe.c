@@ -473,7 +473,7 @@ static void expect_ss(ShmCtx *ctx, ShmMapping *m, const char *key, const char *v
 }
 
 static void check_observe(const char *dir) {
-    CHECK(shm_api_version() == 4);
+    CHECK(shm_api_version() == 5);
     char path[PATH_MAX];
     int n = snprintf(path, sizeof(path), "%s/obs-lru", dir);
     CHECK(n > 0 && (size_t)n < sizeof(path));
@@ -748,6 +748,245 @@ static void check_observe_torn(const char *path) {
     alarm(0);
 }
 
+/* Each key sits in the shard shm_route_index names, as Perl placed it. */
+static void check_route_index(const char *dir, const char *name, ShmVariant variant, uint32_t legacy_shards) {
+    char prefix[PATH_MAX];
+    int n = snprintf(prefix, sizeof(prefix), "%s/%s", dir, name);
+    CHECK(n > 0 && (size_t)n < sizeof(prefix));
+    ShmTable *table;
+    ShmAttachOptions options = { .legacy_shards = legacy_shards };
+    CHECK(shm_attach_sharded(prefix, variant, &options, &table) == SHM_OK);
+    ShmCtx *ctx = shm_ctx_new(0);
+    CHECK(ctx);
+    uint32_t shards = shm_table_shards(table), hits[64] = { 0 };
+    CHECK(shards > 1 && shards <= 64);
+    for (int i = 0; i < 200; i++) {
+        char text[16];
+        snprintf(text, sizeof(text), "r%d", i);
+        ShmValue key = variant == SHM_SS || variant == SHM_SI ? str_value(text) : int_value(i);
+        uint32_t idx = UINT32_MAX;
+        ShmMapping *routed, *shard;
+        CHECK(shm_route_index(table, key, &idx) == SHM_OK && idx < shards);
+        CHECK(shm_route_borrowed(table, key, &routed) == SHM_OK);
+        CHECK(shm_table_shard(table, idx, &shard) == SHM_OK && shard == routed);
+        for (uint32_t s = 0; s < shards; s++) {
+            CHECK(shm_table_shard(table, s, &shard) == SHM_OK);
+            CHECK(shm_exists(ctx, shard, key) == (s == idx ? SHM_OK : SHM_MISS));
+        }
+        hits[idx]++;
+    }
+    for (uint32_t s = 0; s < shards; s++) CHECK(hits[s] > 0);
+    ShmMapping *shard = (ShmMapping *)1;
+    CHECK(shm_table_shard(table, shards, &shard) == SHM_INVALID && !shard);
+    CHECK(shm_table_shard(NULL, 0, &shard) == SHM_INVALID);
+    CHECK(shm_table_shard(table, 0, NULL) == SHM_INVALID);
+    uint32_t idx;
+    CHECK(shm_route_index(NULL, int_value(1), &idx) == SHM_INVALID);
+    CHECK(shm_route_index(table, int_value(1), NULL) == SHM_INVALID);
+    if (variant == SHM_SS || variant == SHM_SI) {
+        ShmValue huge = { .bytes = "x", .size = (size_t)SHM_MAX_STR_LEN + 1 };
+        CHECK(shm_route_index(table, huge, &idx) == SHM_TOO_LARGE);
+    }
+    shm_ctx_free(ctx);
+    shm_table_free(table);
+}
+
+static pid_t reaped_pid(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) _exit(0);
+    int wstatus;
+    CHECK(waitpid(child, &wstatus, 0) == child);
+    return child;
+}
+
+static void expect_writer(ShmMapping *m, uint32_t word, ShmWriterState want) {
+    __atomic_store_n(&m->hdr->wlock, word, __ATOMIC_SEQ_CST);
+    ShmWriterState got = (ShmWriterState)99;
+    CHECK(shm_writer_state(m, &got) == SHM_OK);
+    if (got != want) {
+        fprintf(stderr, "wlock %#x: writer state %d, expected %d\n", word, (int)got, (int)want);
+        exit(1);
+    }
+}
+
+static void expect_recover(ShmCtx *ctx, ShmMapping *m, uint32_t word, int want_repaired) {
+    __atomic_store_n(&m->hdr->seq, 7, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&m->hdr->wlock, word, __ATOMIC_SEQ_CST);
+    uint32_t before = m->hdr->stat_recoveries;
+    int repaired = -1;
+    CHECK(shm_recover_writer(ctx, m, &repaired) == SHM_OK);
+    if (repaired != want_repaired) {
+        fprintf(stderr, "wlock %#x: repaired %d, expected %d\n", word, repaired, want_repaired);
+        exit(1);
+    }
+    uint32_t wlock = __atomic_load_n(&m->hdr->wlock, __ATOMIC_SEQ_CST);
+    uint32_t seq = __atomic_load_n(&m->hdr->seq, __ATOMIC_SEQ_CST);
+    CHECK(want_repaired ? wlock == 0 && !(seq & 1) && seq > 7 && m->hdr->stat_recoveries == before + 1
+                        : wlock == word && seq == 7 && m->hdr->stat_recoveries == before);
+    __atomic_store_n(&m->hdr->seq, want_repaired ? seq : 8, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&m->hdr->wlock, 0, __ATOMIC_SEQ_CST);
+}
+
+struct Repairer { ShmMapping *map; pthread_barrier_t *start; int repaired; };
+
+static void *repairer(void *arg) {
+    struct Repairer *r = arg;
+    ShmCtx *ctx = shm_ctx_new(0);
+    CHECK(ctx);
+    pthread_barrier_wait(r->start);
+    CHECK(shm_recover_writer(ctx, r->map, &r->repaired) == SHM_OK);
+    shm_ctx_free(ctx);
+    return NULL;
+}
+
+/* Lanes racing on one dead lock: exactly one repairs it. */
+static void check_repair_race(ShmMapping *m, uint32_t word) {
+    enum { LANES = 8 };
+    for (int round = 0; round < 50; round++) {
+        __atomic_store_n(&m->hdr->wlock, word, __ATOMIC_SEQ_CST);
+        pthread_barrier_t start;
+        CHECK(pthread_barrier_init(&start, NULL, LANES) == 0);
+        struct Repairer r[LANES];
+        pthread_t threads[LANES];
+        for (int i = 0; i < LANES; i++) {
+            r[i] = (struct Repairer){ .map = m, .start = &start };
+            CHECK(pthread_create(&threads[i], NULL, repairer, &r[i]) == 0);
+        }
+        int repaired = 0;
+        for (int i = 0; i < LANES; i++) {
+            CHECK(pthread_join(threads[i], NULL) == 0);
+            repaired += r[i].repaired;
+        }
+        pthread_barrier_destroy(&start);
+        if (repaired != 1) {
+            fprintf(stderr, "wlock %#x round %d: %d lanes repaired\n", word, round, repaired);
+            exit(1);
+        }
+        CHECK(__atomic_load_n(&m->hdr->wlock, __ATOMIC_SEQ_CST) == 0);
+    }
+}
+
+struct LockChurn { ShmMapping *map; int ready, stop; };
+
+static void *lock_churn(void *arg) {
+    struct LockChurn *c = arg;
+    ShmCtx *ctx = shm_ctx_new(0);
+    CHECK(ctx);
+    ShmHandle *h;
+    CHECK(start_op(ctx, c->map, int_value(1), SHM_OP_WRITE, NULL, &h) == SHM_OK);
+    __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&c->stop, __ATOMIC_RELAXED)) {
+        CHECK(shm_rwlock_wrlock(h));
+        shm_rwlock_wrunlock(h);
+    }
+    shm_ctx_free(ctx);
+    return NULL;
+}
+
+/* A thread of ours cycling the lock never reads as a recycled pid. */
+static void check_state_churn(ShmMapping *m) {
+    struct LockChurn churn = { .map = m };
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, lock_churn, &churn) == 0);
+    while (!__atomic_load_n(&churn.ready, __ATOMIC_ACQUIRE)) shm_rwlock_spin_pause();
+    unsigned counts[4] = { 0 };
+    uint64_t end = shm_monotonic_ns() + 300000000ull;
+    while (shm_monotonic_ns() < end || !counts[SHM_WRITER_LIVE]) {
+        ShmWriterState state;
+        CHECK(shm_writer_state(m, &state) == SHM_OK && (unsigned)state < 4);
+        counts[state]++;
+    }
+    __atomic_store_n(&churn.stop, 1, __ATOMIC_RELAXED);
+    CHECK(pthread_join(thread, NULL) == 0);
+    if (counts[SHM_WRITER_RECYCLED] || counts[SHM_WRITER_DEAD]) {
+        fprintf(stderr, "churn: none %u live %u dead %u recycled %u\n", counts[0], counts[1], counts[2], counts[3]);
+        exit(1);
+    }
+}
+
+static void check_lock_tools(const char *dir) {
+    CHECK(shm_api_version() == 5);
+    check_route_index(dir, "tools-split", SHM_SS, 0);
+    check_route_index(dir, "tools-legacy", SHM_II, 4);
+
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/tools", dir);
+    CHECK(n > 0 && (size_t)n < sizeof(path));
+    ShmMapping *m, *obs;
+    CHECK(shm_attach(path, SHM_II, NULL, &m) == SHM_OK);
+    ShmAttachOptions observe = { .flags = SHM_ATTACH_OBSERVE };
+    CHECK(shm_attach(path, SHM_II, &observe, &obs) == SHM_OK && obs != m);
+    struct stat st;
+    CHECK(stat(path, &st) == 0);
+    uint64_t dev = 0, ino = 0;
+    CHECK(shm_mapping_file(m, &dev, &ino) == SHM_OK && dev == (uint64_t)st.st_dev && ino == (uint64_t)st.st_ino);
+    CHECK(shm_mapping_file(obs, &dev, &ino) == SHM_OK && dev == (uint64_t)st.st_dev && ino == (uint64_t)st.st_ino);
+    CHECK(shm_mapping_file(NULL, &dev, &ino) == SHM_INVALID);
+    CHECK(shm_mapping_file(m, NULL, &ino) == SHM_INVALID && shm_mapping_file(m, &dev, NULL) == SHM_INVALID);
+
+    uint32_t dead = SHM_RWLOCK_WR((uint32_t)reaped_pid());
+    uint32_t live = SHM_RWLOCK_WR((uint32_t)getppid());
+    uint32_t own = SHM_RWLOCK_WR((uint32_t)getpid());
+    expect_writer(m, 0, SHM_WRITER_NONE);
+    expect_writer(m, live, SHM_WRITER_LIVE);
+    expect_writer(m, dead, SHM_WRITER_DEAD);
+    expect_writer(m, SHM_RWLOCK_WR(0), SHM_WRITER_DEAD);
+    expect_writer(m, own, SHM_WRITER_RECYCLED);
+    ShmWriterState state;
+    CHECK(shm_writer_state(obs, &state) == SHM_OK && state == SHM_WRITER_RECYCLED);
+    CHECK(shm_writer_state(NULL, &state) == SHM_INVALID && shm_writer_state(m, NULL) == SHM_INVALID);
+    __atomic_store_n(&m->hdr->wlock, 0, __ATOMIC_SEQ_CST);
+
+    ShmCtx *ctx = shm_ctx_new(0), *other = shm_ctx_new(0);
+    CHECK(ctx && other);
+    ShmHandle *h;
+    CHECK(start_op(ctx, m, int_value(1), SHM_OP_WRITE, NULL, &h) == SHM_OK);
+    CHECK(shm_rwlock_wrlock(h));
+    uint32_t held = __atomic_load_n(&m->hdr->wlock, __ATOMIC_SEQ_CST);
+    CHECK(held == own);
+    CHECK(shm_writer_state(m, &state) == SHM_OK && state == SHM_WRITER_LIVE);
+    int repaired = -1;
+    CHECK(shm_recover_writer(ctx, m, &repaired) == SHM_OK && repaired == 0);
+    CHECK(shm_recover_writer(other, m, &repaired) == SHM_OK && repaired == 0);
+    CHECK(__atomic_load_n(&m->hdr->wlock, __ATOMIC_SEQ_CST) == held);
+    shm_rwlock_wrunlock(h);
+    CHECK(shm_writer_state(m, &state) == SHM_OK && state == SHM_WRITER_NONE);
+
+    expect_recover(ctx, m, 0, 0);
+    expect_recover(ctx, m, live, 0);
+    expect_recover(ctx, m, dead, 1);
+    expect_recover(ctx, m, SHM_RWLOCK_WR(0), 1);
+    expect_recover(ctx, m, own, 1);
+    __atomic_store_n(&m->hdr->wlock, dead, __ATOMIC_SEQ_CST);
+    CHECK(shm_recover_writer(other, obs, &repaired) == SHM_READONLY && repaired == 0);
+    CHECK(__atomic_load_n(&m->hdr->wlock, __ATOMIC_SEQ_CST) == dead);
+    CHECK(shm_recover_writer(NULL, m, &repaired) == SHM_INVALID);
+    CHECK(shm_recover_writer(ctx, NULL, &repaired) == SHM_INVALID);
+    CHECK(shm_recover_writer(ctx, m, NULL) == SHM_INVALID);
+    __atomic_store_n(&m->hdr->wlock, 0, __ATOMIC_SEQ_CST);
+    shm_ctx_free(other);
+
+    check_repair_race(m, dead);
+    check_repair_race(m, own);
+    check_state_churn(m);
+    CHECK(shm_put_ttl(ctx, m, int_value(1), int_value(91), 0) == SHM_OK);
+    shm_ctx_free(ctx);
+
+    char fresh[PATH_MAX];
+    n = snprintf(fresh, sizeof(fresh), "%s.fresh", path);
+    CHECK(n > 0 && (size_t)n < sizeof(fresh));
+    int fd = open(fresh, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(rename(fresh, path) == 0);
+    CHECK(stat(path, &st) == 0);
+    CHECK(shm_mapping_file(m, &dev, &ino) == SHM_OK && !(dev == (uint64_t)st.st_dev && ino == (uint64_t)st.st_ino));
+    shm_detach(obs);
+    shm_detach(m);
+    CHECK(!shm_attached && registry_count() == 0);
+}
+
 static void hold_lock(const char *path, int write) {
     ShmMapping *map;
     CHECK(shm_attach(path, SHM_II, NULL, &map) == SHM_OK);
@@ -816,6 +1055,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "sharded-status") && argc == 4) check_sharded_status(argv[2], argv[3]);
     else if (!strcmp(argv[1], "invalid-mutators")) check_invalid_mutators(argv[2]);
     else if (!strcmp(argv[1], "add")) check_add(argv[2]);
+    else if (!strcmp(argv[1], "lock-tools")) check_lock_tools(argv[2]);
     else if (!strcmp(argv[1], "observe")) check_observe(argv[2]);
     else if (!strcmp(argv[1], "observe-stale")) check_observe_stale(argv[2]);
     else if (!strcmp(argv[1], "observe-timeout")) check_observe_timeout(argv[2]);

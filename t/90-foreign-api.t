@@ -299,6 +299,19 @@ for my $mode (qw(writer reader)) {
 }
 
 {
+    my $split = Data::HashMap::Shared::SS->new_sharded("$dir/tools-split", 4, 1024);
+    $split->put("r$_", "v$_") for 0 .. 199;
+    Data::HashMap::Shared::II->new_sharded("$dir/tools-legacy", 4, 1024);
+    patch_bytes("$dir/tools-legacy.$_", 97, "\x00\x00") for 0 .. 3;
+    my $legacy = Data::HashMap::Shared::II->new_sharded("$dir/tools-legacy", 4, 1024);
+    $legacy->put($_, $_) for 0 .. 199;
+    my $tools = Data::HashMap::Shared::II->new("$dir/tools", 64);
+    is system(@runner, $probe, 'lock-tools', $dir), 0,
+        'shard index, file identity, writer state and repair match the lock paths';
+    is $tools->get(1), 91, 'Perl sees a write after the lanes repaired the lock';
+}
+
+{
     my $prefix = "$dir/race";
     my $set = Data::HashMap::Shared::SS->new_sharded($prefix, 4, 8192, 8000, 300);
     pipe my $gate_r, my $gate_w or die "pipe: $!";

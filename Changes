@@ -5,9 +5,13 @@ Revision history for Data-HashMap-Shared
             (SHM_EXISTS otherwise).
           - C API: SHM_ATTACH_OBSERVE attaches any map read-only; its reads
             never write, lock or recover and return SHM_STALE for a dead
-            writer's unfinished update. SHM_API_VERSION is 4.
+            writer's unfinished update.
           - C API: a read with a timeout now ends at its deadline instead of
             overrunning it by several milliseconds.
+          - C API: shm_route_index, shm_table_shard and shm_mapping_file expose
+            routing and the file a mapping was attached at; shm_writer_state
+            and shm_recover_writer judge and repair a dead writer's lock.
+          - C API: SHM_API_VERSION is 5.
 
 0.24      2026-12-08
           - New: attach-only C API (shm_api.h) for II, IS, SI and SS maps and

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define SHM_API_VERSION 4u
+#define SHM_API_VERSION 5u
 #define SHM_API_LAYOUT_VERSION 10u
 #define SHM_API_DEFAULT_TIMEOUT_MS 5000u
 #define SHM_API_DEFAULT_TTL UINT32_MAX
@@ -32,6 +32,13 @@ typedef enum {
     SHM_EXISTS,
     SHM_STALE
 } ShmStatus;
+
+typedef enum {
+    SHM_WRITER_NONE = 0,
+    SHM_WRITER_LIVE,
+    SHM_WRITER_DEAD,
+    SHM_WRITER_RECYCLED
+} ShmWriterState;
 
 typedef enum {
     SHM_II = 3,
@@ -85,6 +92,15 @@ ShmStatus shm_route(const ShmTable *table, ShmValue key, ShmMapping **out);
 /* The table owns the returned mapping and must stay alive through its last use. */
 ShmStatus shm_route_borrowed(const ShmTable *table, ShmValue key, ShmMapping **out);
 
+/* The shard index a key routes to, and a shard by index; the table owns the
+ * mapping shm_table_shard returns, as with shm_route_borrowed. */
+ShmStatus shm_route_index(const ShmTable *table, ShmValue key, uint32_t *idx);
+ShmStatus shm_table_shard(const ShmTable *table, uint32_t idx, ShmMapping **out);
+
+/* The device and inode the mapping was attached at: a different stat() of the
+ * path means the file was replaced. */
+ShmStatus shm_mapping_file(const ShmMapping *map, uint64_t *dev, uint64_t *ino);
+
 /* Each lane uses its own context serially. Zero selects the default lock-wait
  * budget. A context pins every mapping it uses until it is freed. */
 ShmCtx *shm_ctx_new(uint32_t timeout_ms);
@@ -115,6 +131,16 @@ ShmStatus shm_incr_by(ShmCtx *ctx, ShmMapping *map, ShmValue key, int64_t delta,
 ShmStatus shm_cas_i64(ShmCtx *ctx, ShmMapping *map, ShmValue key,
                       int64_t expected, int64_t desired);
 ShmStatus shm_delete(ShmCtx *ctx, ShmMapping *map, ShmValue key);
+
+/* The write lock as the lock paths judge it, at one instant. SHM_WRITER_DEAD:
+ * its holder has exited. SHM_WRITER_RECYCLED: it holds this process's pid but
+ * no thread here holds the map, so a dead writer's pid was reused. A lock path
+ * repairs both. */
+ShmStatus shm_writer_state(const ShmMapping *map, ShmWriterState *out);
+/* Only that repair: no key operation, no deadline. *repaired is 1 if this call
+ * released a dead writer's lock. SHM_READONLY on a read-only or observing
+ * mapping. */
+ShmStatus shm_recover_writer(ShmCtx *ctx, ShmMapping *map, int *repaired);
 
 #ifdef __cplusplus
 }

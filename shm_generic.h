@@ -804,8 +804,8 @@ static inline void shm_seqlock_write_begin(uint32_t *seq);
 static inline void shm_seqlock_write_end(uint32_t *seq);
 
 /* Force-recover a stale write lock left by a dead process: CAS to our own pid,
- * so a later recoverer can re-recover if we crash mid-repair. */
-static inline void shm_recover_stale_lock(ShmHandle *h, uint32_t observed_wlock) {
+ * so a later recoverer can re-recover if we crash mid-repair. 1 if this call repaired it. */
+static inline int shm_recover_stale_lock(ShmHandle *h, uint32_t observed_wlock) {
     ShmHeader *hdr = h->mapping->hdr;
     uint32_t mypid = SHM_RWLOCK_WR((uint32_t)getpid());
     ShmWrlockMap *ent = shm_wrlock_ent_of(h);
@@ -814,13 +814,13 @@ static inline void shm_recover_stale_lock(ShmHandle *h, uint32_t observed_wlock)
          * map's holds arbitrate instead. */
         uint64_t claimed;
         if (!shm_wrlock_claim_idle(ent, &claimed))
-            return;
+            return 0;
         /* A hold since the claim moves the generation even if the word looks
          * unchanged; the word is read first, so a hold that wrote it is seen. */
         if (__atomic_load_n(&hdr->wlock, __ATOMIC_SEQ_CST) != mypid ||
             __atomic_load_n(&ent->holds, __ATOMIC_SEQ_CST) != claimed) {
             shm_wrlock_unhold(ent);
-            return;
+            return 0;
         }
     } else {
         shm_wrlock_hold(ent);   /* the repair is a hold */
@@ -830,7 +830,7 @@ static inline void shm_recover_stale_lock(ShmHandle *h, uint32_t observed_wlock)
     if (!__atomic_compare_exchange_n(&hdr->wlock, &observed_wlock,
             mypid, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
         shm_wrlock_unhold(ent);
-        return;
+        return 0;
     }
     __atomic_store_n(&ent->owner_token, h->ctx.token, __ATOMIC_RELEASE);
     h->ctx.sig_seen = *h->ctx.sig_count;
@@ -854,6 +854,7 @@ static inline void shm_recover_stale_lock(ShmHandle *h, uint32_t observed_wlock)
     if (__atomic_load_n(&hdr->rwait, __ATOMIC_RELAXED) > 0)
         syscall(SYS_futex, &hdr->wlock, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
     shm_sig_release(h);
+    return 1;
 }
 
 static const struct timespec shm_lock_timeout = { SHM_LOCK_TIMEOUT_SEC, 0 };

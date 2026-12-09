@@ -393,10 +393,8 @@ static const char *value_bytes(ShmValue value) {
     return value.bytes ? (const char *)value.bytes : "";
 }
 
-static ShmStatus route_mapping(const ShmTable *table, ShmValue key, ShmMapping **out) {
-    if (!out) return SHM_INVALID;
-    *out = NULL;
-    if (!table) return SHM_INVALID;
+ShmStatus shm_route_index(const ShmTable *table, ShmValue key, uint32_t *idx) {
+    if (!table || !idx) return SHM_INVALID;
     uint64_t hash;
     if (table->variant == SHM_SI || table->variant == SHM_SS) {
         ShmStatus status = check_bytes(key);
@@ -405,11 +403,26 @@ static ShmStatus route_mapping(const ShmTable *table, ShmValue key, ShmMapping *
     } else {
         hash = shm_hash_int64(key.integer);
     }
-    uint32_t idx = shm_hash_to_shard(hash, table->count - 1, table->routing == SHM_ROUTING_SPLIT);
+    *idx = shm_hash_to_shard(hash, table->count - 1, table->routing == SHM_ROUTING_SPLIT);
+    return SHM_OK;
+}
+
+ShmStatus shm_table_shard(const ShmTable *table, uint32_t idx, ShmMapping **out) {
+    if (!out) return SHM_INVALID;
+    *out = NULL;
+    if (!table || idx >= table->count) return SHM_INVALID;
     ShmMapping *map = table->maps[idx];
     if (map->fork_gen != current_fork_gen()) return SHM_INCOMPATIBLE;
     *out = map;
     return SHM_OK;
+}
+
+static ShmStatus route_mapping(const ShmTable *table, ShmValue key, ShmMapping **out) {
+    if (!out) return SHM_INVALID;
+    *out = NULL;
+    uint32_t idx;
+    ShmStatus status = shm_route_index(table, key, &idx);
+    return status == SHM_OK ? shm_table_shard(table, idx, out) : status;
 }
 
 ShmStatus shm_route(const ShmTable *table, ShmValue key, ShmMapping **out) {
@@ -677,4 +690,49 @@ ShmStatus shm_delete(ShmCtx *ctx, ShmMapping *map, ShmValue key) {
     default: return SHM_INCOMPATIBLE;
     }
     return result(h, ok, SHM_MISS);
+}
+
+ShmStatus shm_mapping_file(const ShmMapping *map, uint64_t *dev, uint64_t *ino) {
+    if (!map || !dev || !ino) return SHM_INVALID;
+    *dev = (uint64_t)map->file_dev;
+    *ino = (uint64_t)map->file_ino;
+    return SHM_OK;
+}
+
+static ShmWriterState writer_state(const ShmMapping *map, uint32_t word) {
+    if (word < SHM_RWLOCK_WRITER_BIT) return SHM_WRITER_NONE;
+    uint32_t pid = word & SHM_RWLOCK_PID_MASK;
+    if (pid != (uint32_t)getpid()) return shm_pid_alive(pid) ? SHM_WRITER_LIVE : SHM_WRITER_DEAD;
+    uint64_t holds = __atomic_load_n(&map->writers->holds, __ATOMIC_SEQ_CST);
+    if ((uint32_t)holds != 0) return SHM_WRITER_LIVE;
+    /* A hold that wrote the word may have ended before holds was read: its
+     * unlock clears the word first, and a new hold moves the generation. */
+    if (__atomic_load_n(&map->hdr->wlock, __ATOMIC_SEQ_CST) != word ||
+        __atomic_load_n(&map->writers->holds, __ATOMIC_SEQ_CST) != holds)
+        return SHM_WRITER_LIVE;
+    return SHM_WRITER_RECYCLED;
+}
+
+ShmStatus shm_writer_state(const ShmMapping *map, ShmWriterState *out) {
+    if (!map || !out) return SHM_INVALID;
+    if (map->fork_gen != current_fork_gen()) return SHM_INCOMPATIBLE;
+    *out = writer_state(map, __atomic_load_n(&map->hdr->wlock, __ATOMIC_SEQ_CST));
+    return SHM_OK;
+}
+
+ShmStatus shm_recover_writer(ShmCtx *ctx, ShmMapping *map, int *repaired) {
+    if (!ctx || !map || !repaired) return SHM_INVALID;
+    *repaired = 0;
+    uint32_t gen = current_fork_gen();
+    if (ctx->fork_gen != gen || map->fork_gen != gen) return SHM_INCOMPATIBLE;
+    if (map->readonly) return SHM_READONLY;
+    uint32_t word = __atomic_load_n(&map->hdr->wlock, __ATOMIC_SEQ_CST);
+    if (writer_state(map, word) < SHM_WRITER_DEAD) return SHM_OK;
+    ShmHandle *h = binding(ctx, map);
+    if (!h) return SHM_NOMEM;
+    h->ctx.error = 0;
+    h->ctx.deadline_ns = 0;
+    shm_prepare_reader_slot(h);
+    *repaired = shm_recover_stale_lock(h, word);
+    return SHM_OK;
 }
